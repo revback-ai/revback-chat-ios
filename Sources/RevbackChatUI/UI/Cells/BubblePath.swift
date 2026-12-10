@@ -1,14 +1,17 @@
 import CoreGraphics
 
-/// §4 строка 70: форма пузыря — радиус 12, у своего правый нижний угол 4, у чужого левый нижний 4.
-/// Геометрия 1:1 с SwiftUI-формой пузыря (эталон формы — `MessageCellTests.legacyBubbleShapePath`), вынесена в
-/// функцию для UIKit-пузыря (`BubbleView`). В RTL путь НЕ зеркалится — как у SwiftUI `Shape` (сам не
-/// переворачивается): «хвост» своего всегда справа внизу.
+/// §1.7: форма пузыря — скругление `18 pt`, острый угол `5 pt`
+/// (у своего правый нижний угол `5 pt`, у чужого левый нижний `5 pt`).
+/// В RTL путь не зеркалится: «хвост» своего всегда справа внизу, чужого — слева внизу.
 enum BubblePath {
 
+    static let cornerRadius: CGFloat = 18
+    static let tailRadius: CGFloat = 5
+
     static func make(rect: CGRect, isMine: Bool) -> CGPath {
-        let r = Theme.bubbleRadius
-        let tail = Theme.bubbleTailRadius
+        let maxR = max(0, min(rect.width, rect.height) / 2)
+        let r = min(cornerRadius, maxR)
+        let tail = min(tailRadius, maxR)
         let bottomLeft = isMine ? r : tail
         let bottomRight = isMine ? tail : r
 

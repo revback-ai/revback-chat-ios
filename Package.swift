@@ -19,8 +19,8 @@ let package = Package(
         // Адрес и checksum подставляет релизный скрипт монорепо revback-chat-sdk.
         .binaryTarget(
             name: "RevbackChatCore",
-            url: "https://github.com/revback-ai/revback-chat-ios/releases/download/0.1.1/RevbackChatCore.xcframework.zip",
-            checksum: "8d7102cb85e775f1fd86294683c8046dd9891c8c66dfdcd8996f5e92b026d312"
+            url: "https://github.com/revback-ai/revback-chat-ios/releases/download/0.1.2/RevbackChatCore.xcframework.zip",
+            checksum: "958916e9ab7bfc3667d9e20a7f1be2c4b12b630e0195968621d608b4333fbf8f"
         ),
         // Заглушка без кода: доносит системную libsqlite3 до продукта «только ядро»
         // (подробности — в комментарии Sources/RevbackChatCoreLink/RevbackChatCoreLink.swift).

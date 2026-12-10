@@ -1,32 +1,28 @@
 import SwiftUI
 import UIKit
 
-/// §4 строка 68: фон #f5f6f8, паддинг 12, зазор 8. §5 п. 3: лента открывается у конца, дальше автопрокрутка — только
-/// если пользователь был у конца; `loadMore` — когда верх ленты на экране после реальной прокрутки, либо без неё, пока
-/// лента не длиннее экрана (§12 п. 56).
-///
-/// Лента — перевёрнутая `UITableView` (`InvertedTableView`) в `UIViewRepresentable`, решения —
-/// у `MessageTableCoordinator` по событиям `UIScrollViewDelegate`. Здесь только граница SwiftUI ↔ UIKit: тело
-/// читает состояние и отдаёт его ЗНАЧЕНИЯМИ, `updateUIView` получает свежий `self` на каждой отрисовке — устаревших
-/// замыканий (§12 п. 53) нет по построению.
+/// §§1.4–1.6, 1.9, 1.18–1.20: лента чата на перевёрнутой `UITableView` (`InvertedTableView`),
+/// фон `#ffffff` (`Theme.panelBg`), отступы `8 / 18 / 14`, зазор `10`.
+/// Пока элементов меньше экрана, они прижаты к низу у поля ввода (индекс `0` перевёрнутой таблицы).
 struct MessageList: View {
     let state: ChatUiState
     @ObservedObject var model: ChatModel
     @Binding var preview: FilePreviewItem?
-    /// Анимированная прокрутка к новой строке (`.anchorThenEnd`). Выключают только тесты ленты — кроме сторожа
-    /// анимации.
     var animatesScrollToEnd: Bool = true
-    /// Лента решила докрутить к концу (`NewRowScroll`). Подставляет только тест: у конца смещение по вставке само не
-    /// отличает «правило крутило» от «не крутило».
     var onScrollToEndDecided: (() -> Void)? = nil
-    /// Лента засчитала прокрутку к началу без жеста касанием (`LoadMoreGate.topObserved`). Подставляет только тест.
     var onTopTouch: (() -> Void)? = nil
+    var onNewMessagePillChange: ((Bool) -> Void)? = nil
+    var externalLink: MessageListLink? = nil
 
-    /// Ссылка на координатор этой ленты — для `onAppear` (новый показ). Класс в `@State`: живёт, пока живёт вью.
-    @State private var link = MessageListLink()
+    @State private var internalLink = MessageListLink()
+
+    private var activeLink: MessageListLink {
+        externalLink ?? internalLink
+    }
 
     var body: some View {
         let binding = $preview
+        let link = activeLink
         MessageTableRepresentable(
             input: MessageListInput(
                 rows: state.rows,
@@ -36,24 +32,31 @@ struct MessageList: View {
                 loadMoreFinished: model.loadMoreFinished,
                 reconnects: model.reconnects,
                 model: model,
-                // Смена `@Published`/привязки — не посреди отрисовки SwiftUI.
                 openPreview: { item in DispatchQueue.main.async { binding.wrappedValue = item } },
                 animatesScrollToEnd: animatesScrollToEnd,
                 onScrollToEndDecided: onScrollToEndDecided,
-                onTopTouch: onTopTouch
+                onTopTouch: onTopTouch,
+                isLoadingMore: state.isLoadingMore,
+                welcome: state.welcome,
+                operatorTyping: state.operatorTyping,
+                language: state.language,
+                timeZone: state.timeZone,
+                onNewMessagePillChange: onNewMessagePillChange
             ),
             link: link
         )
-        // §4 строка 68: фон ленты и под safe area по бокам (альбомная с вырезом).
-        .background(Theme.listBackground)
-        // §12 п. 52: новый показ (и повторный `onAppear` того же вью во вкладке хоста) — гейт заново, лента у конца.
+        .background(Theme.panelBg)
         .onAppear { link.coordinator?.screenShown() }
     }
 }
 
-/// Слабая ссылка `MessageList` → координатор его таблицы (координатор создаёт `makeUIView`).
+/// Слабая ссылка `MessageList` / `RevbackChatView` → координатор его таблицы.
 final class MessageListLink {
     weak var coordinator: MessageTableCoordinator?
+
+    func scrollToBottomFromNewMessagePill() {
+        coordinator?.scrollToBottomFromNewMessagePill()
+    }
 }
 
 /// Обёртка таблицы. Контейнер без трансформа (ему `UIViewRepresentable` ставит `frame`), таблица и
@@ -71,8 +74,6 @@ struct MessageTableRepresentable: UIViewRepresentable {
         return container
     }
 
-    /// Обновление таблицы — синхронно (только UIKit); всё, что меняет `@Published` модели, координатор откладывает
-    /// на `main.async`.
     func updateUIView(_ container: MessageListContainerView, context: Context) {
         link.coordinator = context.coordinator.list
         context.coordinator.list?.update(input: input)
@@ -80,7 +81,6 @@ struct MessageTableRepresentable: UIViewRepresentable {
 
     func makeCoordinator() -> Holder { Holder() }
 
-    /// Держит координатор ленты: `delegate`/`host` таблицы — слабые ссылки.
     final class Holder {
         var list: MessageTableCoordinator?
     }

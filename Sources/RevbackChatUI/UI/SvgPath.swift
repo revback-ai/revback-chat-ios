@@ -17,14 +17,23 @@ enum SvgPath {
 
     /// Строит путь в координатах `0…size`, считая исходный `viewBox` равным `0 0 box box`.
     static func cgPath(d: String, box: CGFloat, size: CGFloat) -> CGPath {
-        let key = "\(size)|\(box)|\(d)"
+        cgPath(
+            d: d,
+            viewBox: CGSize(width: box, height: box),
+            size: CGSize(width: size, height: size)
+        )
+    }
+
+    /// Строит путь в координатах `0…size.width × 0…size.height` для произвольного `viewBox` (в том числе `19×14` у `2checks`).
+    static func cgPath(d: String, viewBox: CGSize, size: CGSize) -> CGPath {
+        let key = "\(size.width)x\(size.height)|\(viewBox.width)x\(viewBox.height)|\(d)"
         if let cached = cache[key] { return cached }
-        let path = parse(d: d, box: box, size: size)
+        let path = parse(d: d, viewBox: viewBox, size: size)
         cache[key] = path
         return path
     }
 
-    private static func parse(d: String, box: CGFloat, size: CGFloat) -> CGPath {
+    private static func parse(d: String, viewBox: CGSize, size: CGSize) -> CGPath {
         let raw = CGMutablePath()
         var s = Scanner(d)
         var cur = CGPoint.zero
@@ -45,23 +54,23 @@ enum SvgPath {
             let rel = cmd.isLowercase
             switch Character(cmd.uppercased()) {
             case "M":
-                guard let x = s.number(), let y = s.number() else { return finish(raw, box: box, size: size) }
+                guard let x = s.number(), let y = s.number() else { return finish(raw, viewBox: viewBox, size: size) }
                 cur = rel ? CGPoint(x: cur.x + x, y: cur.y + y) : CGPoint(x: x, y: y)
                 subStart = cur
                 raw.move(to: cur)
 
             case "L":
-                guard let x = s.number(), let y = s.number() else { return finish(raw, box: box, size: size) }
+                guard let x = s.number(), let y = s.number() else { return finish(raw, viewBox: viewBox, size: size) }
                 cur = rel ? CGPoint(x: cur.x + x, y: cur.y + y) : CGPoint(x: x, y: y)
                 raw.addLine(to: cur)
 
             case "H":
-                guard let x = s.number() else { return finish(raw, box: box, size: size) }
+                guard let x = s.number() else { return finish(raw, viewBox: viewBox, size: size) }
                 cur = CGPoint(x: rel ? cur.x + x : x, y: cur.y)
                 raw.addLine(to: cur)
 
             case "V":
-                guard let y = s.number() else { return finish(raw, box: box, size: size) }
+                guard let y = s.number() else { return finish(raw, viewBox: viewBox, size: size) }
                 cur = CGPoint(x: cur.x, y: rel ? cur.y + y : y)
                 raw.addLine(to: cur)
 
@@ -69,7 +78,7 @@ enum SvgPath {
                 guard let x1 = s.number(), let y1 = s.number(),
                       let x2 = s.number(), let y2 = s.number(),
                       let x = s.number(), let y = s.number()
-                else { return finish(raw, box: box, size: size) }
+                else { return finish(raw, viewBox: viewBox, size: size) }
                 let o = rel ? cur : CGPoint.zero
                 let c1 = CGPoint(x: o.x + x1, y: o.y + y1)
                 let c2 = CGPoint(x: o.x + x2, y: o.y + y2)
@@ -80,7 +89,7 @@ enum SvgPath {
                 guard let rx = s.number(), let ry = s.number(), let rot = s.number(),
                       let large = s.number(), let sweep = s.number(),
                       let x = s.number(), let y = s.number()
-                else { return finish(raw, box: box, size: size) }
+                else { return finish(raw, viewBox: viewBox, size: size) }
                 _ = rot
                 let end = rel ? CGPoint(x: cur.x + x, y: cur.y + y) : CGPoint(x: x, y: y)
                 addCircularArc(raw, from: cur, to: end, radius: max(rx, ry),
@@ -92,15 +101,15 @@ enum SvgPath {
                 cur = subStart
 
             default:
-                return finish(raw, box: box, size: size)
+                return finish(raw, viewBox: viewBox, size: size)
             }
         }
-        return finish(raw, box: box, size: size)
+        return finish(raw, viewBox: viewBox, size: size)
     }
 
-    private static func finish(_ path: CGMutablePath, box: CGFloat, size: CGFloat) -> CGPath {
-        guard box > 0, size != box else { return path }
-        var t = CGAffineTransform(scaleX: size / box, y: size / box)
+    private static func finish(_ path: CGMutablePath, viewBox: CGSize, size: CGSize) -> CGPath {
+        guard viewBox.width > 0, viewBox.height > 0, size != viewBox else { return path }
+        var t = CGAffineTransform(scaleX: size.width / viewBox.width, y: size.height / viewBox.height)
         return path.copy(using: &t) ?? path
     }
 

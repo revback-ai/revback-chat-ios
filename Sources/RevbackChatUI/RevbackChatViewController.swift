@@ -36,13 +36,13 @@ public final class RevbackChatViewController: UIViewController {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) не поддерживается") }
 
-    /// §4 строка 65: статус-бар на primary, глифы светлые.
-    public override var preferredStatusBarStyle: UIStatusBarStyle { .lightContent }
+    /// §1, §1.1: фон окна и шапки светлый (`#ffffff`), глифы статус-бара тёмные.
+    public override var preferredStatusBarStyle: UIStatusBarStyle { .darkContent }
     public override var childForStatusBarStyle: UIViewController? { nil }
 
     public override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .white
+        view.backgroundColor = Theme.panelBgUIColor
 
         let close: () -> Void = { [weak self] in
             guard let self else { return }

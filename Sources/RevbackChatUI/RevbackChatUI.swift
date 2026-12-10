@@ -50,7 +50,7 @@ public enum RevbackChatUI {
         presenter.present(vc, animated: animated)
     }
 
-    /// Закрывает экран вместе со всем, что открыто поверх него (меню скрепки, выбор файла, просмотр файла).
+    /// Закрывает экран вместе со всем, что открыто поверх него (меню вложений, выбор файла, просмотр файла).
     public static func dismiss(animated: Bool = true) {
         guard Thread.isMainThread else {
             DispatchQueue.main.async { dismiss(animated: animated) }

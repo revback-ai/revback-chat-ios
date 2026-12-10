@@ -1,9 +1,8 @@
-/* Internal UI spec, §8 — widget strings (en), verbatim */
+/* Internal UI spec, §8 + plan #319 — widget strings (en), verbatim */
 "rb_title" = "Chat";
 "rb_placeholder" = "Type a message…";
 "rb_send" = "Send";
 "rb_close" = "Minimize chat";
-"rb_failed" = "Not delivered — click to retry";
 "rb_not_configured" = "Chat is temporarily unavailable";
 "rb_attachment" = "Attachment";
 "rb_deleted" = "Message deleted";
@@ -14,12 +13,10 @@
 "rb_download" = "Download";
 "rb_attach_too_big" = "File is too large";
 "rb_attach_failed" = "Could not attach the file";
-"rb_attach_limit" = "No more than 10 files per message";
-"rb_empty_hint" = "Write to us — we will reply!";
+"rb_attach_limit" = "No more than %d files per message";
 /* outside §8: accessibility action label on an undelivered bubble (§12 items 40/42) */
 "rb_cancel_sending" = "Cancel sending";
 "rb_offline" = "No connection";
-"rb_online" = "Back online";
 "rb_refresh" = "Refresh";
 /* outside §8 — tolerant parsing stubs */
 "rb_unreadable" = "Could not display the message";
@@ -29,3 +26,31 @@
 /* §8, §12 item 83: accessibility label of a video in the composer chip and in the list — "Video, <duration>, <name>" */
 "rb_video" = "Video";
 "rb_uploading" = "uploading";
+/* Plan #319 (§1.5, §1.8, §1.9, §1.11, §1.16, §1.17, §1.18, §1.19, §1.20, §1.21) */
+"rb_welcome_default" = "How can we help?";
+"rb_sent" = "Sent";
+"rb_read" = "Read";
+"rb_not_sent" = "Not sent";
+"rb_retry" = "Retry";
+"rb_sending" = "Sending…";
+"rb_typing" = "Agent is typing…";
+"rb_typing_named" = "%@ is typing…";
+"rb_typing_assistant" = "Assistant is typing…";
+"rb_show_more" = "Show more";
+"rb_show_less" = "Show less";
+"rb_copy" = "Copy";
+"rb_copied" = "Copied";
+"rb_mic" = "Dictate";
+"rb_mic_done" = "Done";
+"rb_mic_cancel" = "Cancel recording";
+"rb_mic_transcribing" = "Transcribing…";
+"rb_mic_denied" = "No microphone access";
+"rb_mic_unheard" = "Could not hear you — try again";
+"rb_mic_failed" = "Could not transcribe — please type";
+"rb_mic_too_long" = "Recording is too long — up to 2 minutes";
+"rb_today" = "Today";
+"rb_yesterday" = "Yesterday";
+"rb_new_message" = "↓ New message";
+"rb_loading_earlier" = "Loading earlier messages…";
+"rb_uploading_percent" = "Uploading %d%%";
+"rb_upload_cancel" = "Cancel upload";

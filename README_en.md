@@ -38,7 +38,7 @@ Package Manager from this repository; the matching Android version is on Maven C
 | Swift Package Manager | `swift-tools-version` 5.9 |
 | Swift | checked on Xcode 26.3 (Swift 6.2.4). The core is built in Swift 5 language mode (`-swift-version 5` in the module's `.swiftinterface`). The package and all examples in this guide build in Swift 5 language mode, including with default `MainActor` isolation (`SWIFT_DEFAULT_ACTOR_ISOLATION`) — the example from "Attachments and previews" then produces isolation warnings. In Swift 6 language mode some of the examples do not build: strict data-race checking requires changes to them. Older Xcode versions have not been checked |
 | Firebase Cloud Messaging | added by your app — the SDK package does not pull Firebase in |
-| Permissions | the ready-made screen needs no `NS…UsageDescription` strings; the notification permission is requested by your app |
+| Permissions | attachments need no `NS…UsageDescription` strings; when linking `RevbackChatUI`, `NSMicrophoneUsageDescription` in the host app's `Info.plist` is **required for TestFlight / App Store uploads** — Apple scans `AVAudioRecorder` in the binary even when `features.voiceInput == false` (`ITMS-90683`, e.g. `"Voice input for support chat messages"`; the system permission prompt is never shown unless `features.voiceInput == true` and the user taps the microphone button, and without the key the button stays hidden so the app never crashes; `RevbackChatCore`-only integrations do not need it); the notification permission is requested by your app |
 | Keychain | the SDK keeps its identifiers in the Keychain, so the build must be signed — simulator builds included (ad hoc is enough). Without a signature the Keychain answers `errSecMissingEntitlement` and the conversation never opens |
 
 ## Dependencies and compatibility
@@ -77,7 +77,7 @@ release (see "Compatibility and versioning"), so take updates within the minor v
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/revback-ai/revback-chat-ios", .upToNextMinor(from: "0.1.1"))
+    .package(url: "https://github.com/revback-ai/revback-chat-ios", .upToNextMinor(from: "0.1.2"))
 ],
 targets: [
     .target(
@@ -204,11 +204,16 @@ final class SupportHostController: UIViewController {
 }
 ```
 
-- The screen mirrors the RevBack website widget: a header in the channel colour, incoming messages
-  with the sender's name, your own messages with delivery states, attachments and a composer.
+- The screen mirrors the RevBack website widget: a light header without colored fill and with a
+  conditional logo circle, a welcome intro and quick replies, incoming messages with formatted text
+  (`bold`, `italic`, `strike`, `code`, `pre`, links) and a Copy button, collapsing messages longer than
+  25 lines, your own messages in the channel colour with contrast text (`onPrimary`) and `2checks` /
+  retry subline, in-bubble attachment upload progress and retry after tapping Send, voice dictation (up to
+  2:00), per-channel drafts, day separators, a `↓ New message` pill, `Loading earlier messages…` and a
+  typing indicator.
 - `RevbackChatUI.present(over:)` shows the screen modally, full screen; the close button in the header
   closes it. A repeated `present` while the screen is shown is a no-op. It can be called from any thread.
-- `RevbackChatUI.dismiss()` closes the screen together with everything open on top of it (the paperclip menu,
+- `RevbackChatUI.dismiss()` closes the screen together with everything open on top of it (the attachment menu,
   a file picker, an attachment preview): it dismisses through the controller that presented the screen.
   `RevbackChatUI.isPresented` tells whether the screen is shown; if the screen went away without `dismiss()`
   (say, you dismissed the controller it was presented over), `isPresented` returns `false` and the next
@@ -226,7 +231,7 @@ final class SupportHostController: UIViewController {
 - A screen opened before `RevbackChat.shared.configure` shows "Chat is temporarily unavailable" with a
   "Refresh" button and comes alive on its own as soon as you call `configure`. If `configure` never happens,
   the screen simply stays in that state.
-- Attachments: the paperclip opens a menu with "Photo or Video" (`PHPickerViewController`) and "File"
+- Attachments: the "+" button opens a menu with "Photo or Video" (`PHPickerViewController`) and "File"
   (`UIDocumentPickerViewController`). Both pickers run outside the app process and hand over only the
   selected files — no permissions and no `NS…UsageDescription` strings are needed. Up to 10 files per
   message; the file size cap is set by the channel. Received files open in the system `QLPreviewController`.
@@ -240,7 +245,15 @@ final class SupportHostController: UIViewController {
   multi-frame images over the cap are not sent. The screen takes the cover frame and the duration of a video by itself.
 - Your own attachment is rendered from a local copy of the picked file in the app cache (the copies take
   up to 50 MB), and without a copy it is downloaded from the server as soon as the server confirms the send.
-- The screen's strings are English when the system language is English, and Russian otherwise.
+- Localization: `ru`, `en`, and `kk` (other system languages fall back to Russian). `RevbackChatUI`
+  picks `kk.lproj` from `Bundle.module` by `Locale.preferredLanguages` directly even if the host app
+  does not declare Kazakh; adding `kk` to the host's `CFBundleLocalizations` translates system sheets
+  (`PHPicker`, `UIDocumentPicker`, microphone prompt) and enables the per-app language setting in iOS Settings.
+- Voice dictation (`features.voiceInput == true`): when linking `RevbackChatUI`, add `NSMicrophoneUsageDescription`
+  to your app's `Info.plist` — the key is required to pass TestFlight / App Store upload validation (`ITMS-90683`,
+  because `RevbackChatUI` compiles `AVAudioRecorder`) even when `features.voiceInput == false`. The system permission
+  prompt is only shown when `features.voiceInput == true` and the user taps the microphone button; if the key is absent
+  from `Bundle.main`, the button stays hidden so the app never crashes.
 - While shown, the screen holds the `RevbackChatDelegate` (the core has a single delegate): do not set your
   own delegate next to the ready-made screen — follow the data through streams instead (see "Observing data
   from Swift").
@@ -357,9 +370,13 @@ func statusLabel(_ message: Message) -> String {
   `conversation.events` carries feed events (`ChatEvent.Added`, `Updated`, `Deleted`, `ReadByOperator`,
   `OperatorTyping`, `Reset`).
 - Typing: `conversation.setTyping(draft:)` tells the server the visitor is typing (`nil` — stopped). It is sent
-  only when the channel has `features.typing` switched on and the conversation is open, at most once every 3 s.
+  only when the channel has `features.typing` switched on and the conversation is open, at most once every 2 s.
   Whether the operator is typing comes from the `conversation.operatorTyping` stream (`TypingState?`: `sender`,
   `until`; `nil` — not typing).
+- Voice dictation: `conversation.transcribe(audio:mimeType:lang:)` when `features.voiceInput == true` returns
+  `TranscriptionResult` (`Text`, `TooLong`, `Failed`).
+- Quick replies and formatted text: `Branding.quickReplies`, `Message.formatted` (`Formatted(text, marks)`
+  with UTF-16 `Mark` spans).
 - `conversation.unreadInConversation` is a stream with the number of unread incoming messages inside the
   conversation.
 
@@ -866,13 +883,20 @@ The SDK waits no longer than 10 seconds for the provider, the first `onResult` c
 means the host declined and the identity stays as it was. If the token has expired in the meantime, the SDK
 asks the provider for a new one once by itself.
 
-If a verified user's session is gone (it expired, for example), the server no longer issues an anonymous
-session under that visitor. The SDK then creates a new anonymous visitor — as on logout: the send queue and the
-feed are wiped, unsent messages disappear from the feed, and each one produces the telemetry event
-`TelemetryEvent.SendFailed(messageId, "identity_lost")`; the feed receives `ChatEvent.Reset`, followed by
-`TelemetryEvent.IdentityLost`. The SDK sends the user's attributes to the new visitor by itself. If the user is
-still signed in to your app, call `identify` again. The SDK has a single telemetry listener — keep your logging
-in it as well:
+If a verified user's session has expired or been revoked (`401`), the SDK does **not** start an anonymous
+session under the same visitor and does **not** wipe the conversation: it waits for `identify` and signs in
+directly (`sign-in`). If the token belongs to the same user (`sub`), the conversation and the send queue are
+preserved without `ChatEvent.Reset` or `TelemetryEvent.IdentityLost`; if a different user signs in under the
+token, the previous user's state is cleared just as on a user switch.
+
+Falling back to a new anonymous visitor only happens when the previous visitor is already bound to a verified
+identity on the server (`409`), yet signing in with an identity is not possible (for example, identity
+verification was turned off in the channel settings or the local identity marker was lost). In that case the
+SDK creates a new anonymous visitor: the send queue and the feed are wiped, unsent messages disappear from the
+feed, and each one produces the telemetry event `TelemetryEvent.SendFailed(messageId, "identity_lost")`; the
+feed receives `ChatEvent.Reset`, followed by `TelemetryEvent.IdentityLost`. The SDK sends the user's attributes
+to the new visitor by itself. Listening for this event lets you call `identify` again if the user is still
+signed in to your app. The SDK has a single telemetry listener — keep your logging in it as well:
 
 ```swift
 import Foundation
@@ -1046,13 +1070,17 @@ The SDK ships its own privacy manifest (`PrivacyInfo.xcprivacy`), which Xcode ta
 app's Privacy Report (Product → Archive → Generate Privacy Report). What it declares:
 
 - **No tracking** (`NSPrivacyTracking = false`, no tracking domains).
-- **No required-reason APIs** (`NSPrivacyAccessedAPITypes` is empty): the visitor, installation and session
-  identifiers are kept in the Keychain, not in `UserDefaults`; the SDK neither reads nor writes file dates —
-  the ready-made screen's cap on attachment copies tells a copy's age from its file name.
+- **Required-reason APIs**: `NSPrivacyAccessedAPITypes` declares only `NSPrivacyAccessedAPICategoryUserDefaults`
+  with reason `CA92.1` — used solely by the ready-made screen (`RevbackChatUI`) to store the unsent message
+  draft on the device. The visitor, installation and session identifiers are still kept in the Keychain, and
+  the SDK still neither reads nor writes file dates — the ready-made screen's cap on attachment copies tells
+  a copy's age from its file name.
 - **Collected data** goes only to the RevBack server to make the chat work (`App Functionality`), not
   for tracking, and is linked to the user (after `identify` — to your user):
   - message text — `Customer Support`;
   - photos and videos in attachments — `Photos or Videos`, other files — `Other User Content`;
+  - voice dictation audio — `Audio Data` (`NSPrivacyCollectedDataTypeAudioData`, sent to the RevBack server
+    for speech-to-text transcription when the user dictates a message; not stored on the server after transcription);
   - the visitor and installation identifiers assigned by the SDK — `User ID`;
   - name, email, phone — `Name`, `Email Address`, `Phone Number`, your own user identifiers
     (the `ids` claim) — `User ID`: they live in the identity token issued by your backend, and the SDK
@@ -1074,14 +1102,15 @@ into your app's resources.
 ## Capabilities your channel controls
 
 Some capabilities depend on your channel settings and on the service version: identity verification,
-attachments, the typing indicator, the unread counter, attributes, message edits and deletions. The current
+attachments, the typing indicator, voice dictation (`voiceInput`), welcome quick replies (`quickReplies`),
+the unread counter, attributes, message edits and deletions. The current
 set arrives as the `RevbackChat.shared.branding` stream: subscribe to it (`for await`) or read
 `RevbackChat.shared.branding.value?.features`. The SDK raises a telemetry event for two switched-off
 capabilities: `identify` with identity verification off — `TelemetryEvent.IdentifyFailed("identify_disabled")`,
 and attributes the server does not accept — `TelemetryEvent.AttributesUnavailable`. For the rest (attachments,
-typing, the unread counter, edits and deletions) the SDK reports nothing separately — check `features`
+typing, dictation, the unread counter, edits and deletions) the SDK reports nothing separately — check `features`
 yourself: with `typing == false`, for example, `setTyping` sends nothing. The same object carries the channel's
-look (`title`, `primaryColor`, `logoUrl`, `welcomeText`) and the attachment size cap (`maxFileSize`).
+look (`title`, `primaryColor`, `logoUrl`, `welcomeText`, `quickReplies`) and the attachment size cap (`maxFileSize`).
 
 ## Compatibility and versioning
 
@@ -1112,8 +1141,8 @@ How the API is shaped so that updates do not break your build:
   not `Data`: the ready-made screen converts `Data` into it byte by byte (`KotlinByteArray(size:)` with a
   closure) and does so off the main thread — a custom screen should do the same.
 - **States and events** (`ConnectionState`, `ConversationState`, `MessageStatus`, `Sender`, `ChatEvent`,
-  `UploadResult`, `PushAction`, `TelemetryEvent`, `TestPushResult`, `TestPushRejection`) are deliberately
-  NOT `sealed`: the set of cases grows, and a new case must not break your build. In Swift they are plain
+  `UploadResult`, `TranscriptionResult`, `PushAction`, `TelemetryEvent`, `TestPushResult`,
+  `TestPushRejection`) are deliberately NOT `sealed`: the set of cases grows, and a new case must not break your build. In Swift they are plain
   classes — there are no Swift enums and no `onEnum(of:)` for them; check them with `is`/`as?`, and an
   "otherwise" branch is always there. Check a case by type (`is ConnectionState.Connected`) rather than by
   equality: a case without data may gain data later. Cases carrying data are created by the SDK alone; in
@@ -1165,8 +1194,8 @@ How the API is shaped so that updates do not break your build:
   `RevbackChatUI.present(over:)`.** A screen you presented yourself (`RevbackChatViewController`,
   `RevbackChatView`) is yours to close — through the controller that presented it, so that any sheets open on
   top close along with it.
-- **The minimum is iOS 15**, but the ready-made screen has not yet been checked on iOS 15 and 16: it has been
-  checked on current iOS versions.
+- **The minimum is iOS 15**: the ready-made screen has been verified on current iOS versions and on the
+  iOS 16.1 simulator; it has not been tested on iOS 15 (no iOS 15 runtime installed).
 - **The ready-made screen has been checked on iPhone in portrait orientation**; it has not been checked on
   iPad or in landscape.
 - **The screen does not follow the system text size** (Dynamic Type): text sizes are fixed.

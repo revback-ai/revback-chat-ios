@@ -23,19 +23,136 @@ enum Theme {
     static let mutedHex = "#9ca3af"
     /// §4 строка 70: рамка чужого пузыря; §4 строка 79: линия над композером.
     static let hairlineHex = "#e3e5e8"
-    /// §4 строка 73: «✓✓» прочитано оператором.
-    static let readTicksHex = "#bfe3ff"
-    /// §4 строка 74: пунктир недоставленного.
-    static let failedOutlineHex = "#e53935"
     /// §4 строка 79: рамка скрепки и поля, глиф скрепки.
     static let controlBorderHex = "#d4d7dc"
     static let controlGlyphHex = "#9aa1ad"
     /// §4 строка 80: чип файла.
     static let chipBackgroundHex = "#eef1f6"
-    static let chipTextHex = "#41485a"
-    static let chipCloseHex = "#6b7280"
+    static let chipTextHex = "#111827"
+    static let chipCloseHex = "#7c7889"
     /// §4 строка 81 и §7: шапка без брендинга.
     static let neutralHeaderHex = "#6b7280"
+
+    // MARK: Палитра widget.js + карточка #319 / лёгкий визуал P-290 (§1.1–§1.21)
+
+    /// Контрастные цвета на цвете клиента (§1.14, карточка #319 п. 10).
+    static let onPrimaryDarkHex = "#1d1d1f"
+    static let onPrimaryLightHex = "#ffffff"
+    /// Фон окна и шапки (§1, §1.1).
+    static let panelBgHex = "#ffffff"
+    /// Основной текст окна, заголовка, поля ввода и полосы записи (§1, §1.1, §1.13, §1.17).
+    static let panelInkHex = "#111827"
+    /// Крестик шапки (§1.1, P-290).
+    static let headerCloseHex = "#5f5b6c"
+    static let headerCloseBgHex = "#f3f4f8"
+    static let headerClosePressedBgHex = "#e7e9f0"
+    /// Полоса «Нет соединения» (§1.2).
+    static let offlineBgHex = "#fff3dc"
+    static let offlineInkHex = "#7a4b00"
+    static let offlineDotHex = "#e0961a"
+    /// Пузырь оператора, AI, системы и «печатает» (§1.7, §1.9).
+    static let theirsBgHex = "#f3f4f8"
+    static let theirsInkHex = "#111827"
+    /// Подпись отправителя, строка времени под пузырём, текст плашки дня и «Загружаем более ранние…» (§1.7–§1.9, §1.18, §1.20).
+    static let secondaryInkHex = "#7c7889"
+    /// Ссылка в ответе, ссылка на файл у оператора и кнопка «Показать полностью» / «Свернуть» (§1.7, §1.10, §1.11).
+    static let linkHex = "#1a66d6"
+    /// Галочки `2checks` под своим пузырём (§1.8, карточка #319 п. 3).
+    static let checksSentHex = "#8a9bb0"
+    static let checksReadHex = "#2f9be8"
+    /// Кнопка «Повторить» под пузырём (§1.8, карточка #319 п. 4).
+    static let retryInkHex = "#c62828"
+    /// Точки индикатора «печатает» (§1.9).
+    static let typingDotHex = "#8d899a"
+    /// Рамка карточки выбранных файлов над полем (§1.12).
+    static let chipsBorderHex = "#e5e7eb"
+    /// Фон чипа файла-документа и плашки разделителя дня (§1.12, §1.18).
+    static let docChipBgHex = "#f3f4f8"
+    static let dayPillBgHex = "#f3f4f8"
+    /// Рамка карточки поля ввода: в покое и в фокусе (§1.13, P-290).
+    static let composerBorderHex = "#e5e7eb"
+    static let composerFocusBorderHex = "#c9cbd2"
+    /// Иконки скрепки, микрофона и отмены записи (§1.13, §1.17).
+    static let composerIconHex = "#8b8b92"
+    /// Плейсхолдер поля ввода и надпись «Расшифровываем…» (§1.13, §1.17).
+    static let placeholderInkHex = "#8b8b92"
+    /// Неактивная кнопка отправки при пустом поле без файлов (P-290).
+    static let sendDisabledBgHex = "#f3f4f8"
+    static let sendDisabledInkHex = "#a0a0ab"
+    /// Кнопка «Копировать» у ответа (§1.16).
+    static let copyBorderHex = "#e5e7eb"
+    static let copyIconHex = "#5f5b6c"
+    /// Плашка тоста и кружок крестика на миниатюре выбранного медиа (§1.12, §1.16, §1.17).
+    static let toastBgHex = "#111827"
+    /// Красная точка записи голоса (§1.17).
+    static let recDotHex = "#e53935"
+    /// Кольцо кружка-загрузки при расшифровке и подгрузке истории (§1.17, §1.20).
+    static let spinnerTrackHex = "#e5e7eb"
+    /// Быстрые кнопки приветствия без рамки (§1.6, P-290).
+    static let quickReplyBgHex = "#f3f4f8"
+    static let quickReplyPressedBgHex = "#e7e9f0"
+    static let quickReplyInkHex = "#111827"
+
+    static var neutralHeader: Color { color(hex: neutralHeaderHex)! }
+    static var onPrimaryDark: Color { color(hex: onPrimaryDarkHex)! }
+    static var onPrimaryLight: Color { color(hex: onPrimaryLightHex)! }
+    static var panelBg: Color { color(hex: panelBgHex)! }
+    static var panelInk: Color { color(hex: panelInkHex)! }
+    static var headerClose: Color { color(hex: headerCloseHex)! }
+    static var headerCloseBg: Color { color(hex: headerCloseBgHex)! }
+    static var headerClosePressedBg: Color { color(hex: headerClosePressedBgHex)! }
+    static var offlineBg: Color { color(hex: offlineBgHex)! }
+    static var offlineInk: Color { color(hex: offlineInkHex)! }
+    static var offlineDot: Color { color(hex: offlineDotHex)! }
+    static var theirsBg: Color { color(hex: theirsBgHex)! }
+    static var theirsInk: Color { color(hex: theirsInkHex)! }
+    static var secondaryInk: Color { color(hex: secondaryInkHex)! }
+    static var link: Color { color(hex: linkHex)! }
+    static var checksSent: Color { color(hex: checksSentHex)! }
+    static var checksRead: Color { color(hex: checksReadHex)! }
+    static var retryInk: Color { color(hex: retryInkHex)! }
+    static var typingDot: Color { color(hex: typingDotHex)! }
+    /// Подложка `code` и `pre`: `rgba(17, 24, 39, .06)` (§1.10, P-290).
+    static let codeBgUIColor = UIColor(red: 17.0 / 255.0, green: 24.0 / 255.0, blue: 39.0 / 255.0, alpha: 0.06)
+    static let codeBg = Color(red: 17.0 / 255.0, green: 24.0 / 255.0, blue: 39.0 / 255.0, opacity: 0.06)
+    static var chipsBorder: Color { color(hex: chipsBorderHex)! }
+    static var docChipBg: Color { color(hex: docChipBgHex)! }
+    static var dayPillBg: Color { color(hex: dayPillBgHex)! }
+    static var composerBorder: Color { color(hex: composerBorderHex)! }
+    static var composerFocusBorder: Color { color(hex: composerFocusBorderHex)! }
+    static var composerIcon: Color { color(hex: composerIconHex)! }
+    static var placeholderInk: Color { color(hex: placeholderInkHex)! }
+    static var sendDisabledBg: Color { color(hex: sendDisabledBgHex)! }
+    static var sendDisabledInk: Color { color(hex: sendDisabledInkHex)! }
+    static var copyBorder: Color { color(hex: copyBorderHex)! }
+    static var copyIcon: Color { color(hex: copyIconHex)! }
+    static var toastBg: Color { color(hex: toastBgHex)! }
+    static var recDot: Color { color(hex: recDotHex)! }
+    static var spinnerTrack: Color { color(hex: spinnerTrackHex)! }
+    static var quickReplyBg: Color { color(hex: quickReplyBgHex)! }
+    static var quickReplyPressedBg: Color { color(hex: quickReplyPressedBgHex)! }
+    static var quickReplyInk: Color { color(hex: quickReplyInkHex)! }
+
+    static var onPrimaryDarkUIColor: UIColor { uiColor(hex: onPrimaryDarkHex)! }
+    static var onPrimaryLightUIColor: UIColor { uiColor(hex: onPrimaryLightHex)! }
+    static var panelBgUIColor: UIColor { uiColor(hex: panelBgHex)! }
+    static var panelInkUIColor: UIColor { uiColor(hex: panelInkHex)! }
+    static var theirsBgUIColor: UIColor { uiColor(hex: theirsBgHex)! }
+    static var theirsInkUIColor: UIColor { uiColor(hex: theirsInkHex)! }
+    static var secondaryInkUIColor: UIColor { uiColor(hex: secondaryInkHex)! }
+    static var linkUIColor: UIColor { uiColor(hex: linkHex)! }
+    static var checksSentUIColor: UIColor { uiColor(hex: checksSentHex)! }
+    static var checksReadUIColor: UIColor { uiColor(hex: checksReadHex)! }
+    static var retryInkUIColor: UIColor { uiColor(hex: retryInkHex)! }
+    static var typingDotUIColor: UIColor { uiColor(hex: typingDotHex)! }
+    static var dayPillBgUIColor: UIColor { uiColor(hex: dayPillBgHex)! }
+    static var copyBorderUIColor: UIColor { uiColor(hex: copyBorderHex)! }
+    static var copyIconUIColor: UIColor { uiColor(hex: copyIconHex)! }
+    static var toastBgUIColor: UIColor { uiColor(hex: toastBgHex)! }
+    static var spinnerTrackUIColor: UIColor { uiColor(hex: spinnerTrackHex)! }
+    static var quickReplyBgUIColor: UIColor { uiColor(hex: quickReplyBgHex)! }
+    static var quickReplyPressedBgUIColor: UIColor { uiColor(hex: quickReplyPressedBgHex)! }
+    static var quickReplyInkUIColor: UIColor { uiColor(hex: quickReplyInkHex)! }
 
     static var surface: Color { color(hex: surfaceHex)! }
     static var ink: Color { color(hex: inkHex)! }
@@ -80,17 +197,16 @@ enum Theme {
     static let errorBarPaddingVertical: CGFloat = 8
     static let errorBarPaddingHorizontal: CGFloat = 12
 
-    // MARK: Лента (§4 строка 68)
+    // MARK: Лента (§1.4 + легаси §4 строка 68)
 
     static let listPadding: CGFloat = 12
     static let bubbleGap: CGFloat = 8
 
-    // MARK: Пустое состояние (§4 строка 69)
-
-    static let emptyIconSize: CGFloat = 64
-    static let emptyIconOpacity: Double = 0.5
-    static let emptyTextSize: CGFloat = 14
-    static let emptyGap: CGFloat = 12
+    /// §1.4 Лента (`widget.js` `.list`): отступы `8` сверху, `18` по бокам, `14` снизу; зазор между элементами `10`.
+    static let listTopPadding: CGFloat = 8
+    static let listHorizontalPadding: CGFloat = 18
+    static let listBottomPadding: CGFloat = 14
+    static let listItemGap: CGFloat = 10
 
     // MARK: Пузырь (§4 строки 70–77)
 
@@ -114,15 +230,6 @@ enum Theme {
     static let timeFontSize: CGFloat = 10
     static let timeOpacity: Double = 0.55
     static let timeTopGap: CGFloat = 3
-
-    static let ticksFontSize: CGFloat = 11
-    static let ticksOpacity: Double = 0.8
-    static let ticksKerning: CGFloat = -1
-
-    static let failedBubbleOpacity: Double = 0.55
-    static let failedOutlineWidth: CGFloat = 1
-    /// Веб-виджет: `border:1px dashed #e53935`; шаг пунктира — [3, 3], единое значение с Android.
-    static let failedDash: [CGFloat] = [3, 3]
 
     static let deletedOpacity: Double = 0.6
 
@@ -264,13 +371,83 @@ enum Theme {
     static func isValidHex(_ hex: String) -> Bool { normalizedHex(hex) != nil }
 
     static func color(hex: String) -> Color? {
-        guard let normalized = normalizedHex(hex),
-              let v = UInt32(normalized.dropFirst(), radix: 16) else { return nil }
+        guard let (r, g, b) = rgbChannels(hex: hex) else { return nil }
         return Color(
-            red: Double((v >> 16) & 0xff) / 255,
-            green: Double((v >> 8) & 0xff) / 255,
-            blue: Double(v & 0xff) / 255
+            red: Double(r) / 255.0,
+            green: Double(g) / 255.0,
+            blue: Double(b) / 255.0
         )
+    }
+
+    static func uiColor(hex: String) -> UIColor? {
+        guard let (r, g, b) = rgbChannels(hex: hex) else { return nil }
+        return UIColor(
+            red: CGFloat(r) / 255.0,
+            green: CGFloat(g) / 255.0,
+            blue: CGFloat(b) / 255.0,
+            alpha: 1.0
+        )
+    }
+
+    static func rgbChannels(hex: String?) -> (Int, Int, Int)? {
+        guard let hex,
+              let normalized = normalizedHex(hex),
+              let v = UInt32(normalized.dropFirst(), radix: 16) else { return nil }
+        return (
+            Int((v >> 16) & 0xff),
+            Int((v >> 8) & 0xff),
+            Int(v & 0xff)
+        )
+    }
+
+    // MARK: Контраст на цвете клиента (§1.14)
+
+    /// Тёмный `#1d1d1f` или белый `#ffffff` на цвете клиента — 1:1 по формуле карточки #319 п. 10 (§1.14).
+    /// При `nil` или невалидном `hex` берётся `neutralHeaderHex` (`#6b7280`).
+    static func onPrimaryHex(_ hex: String?) -> String {
+        let (r, g, b) = rgbChannels(hex: hex) ?? rgbChannels(hex: neutralHeaderHex)!
+        return onPrimaryIsDark(r: r, g: g, b: b) ? onPrimaryDarkHex : onPrimaryLightHex
+    }
+
+    static func onPrimary(hex: String?) -> Color {
+        color(hex: onPrimaryHex(hex))!
+    }
+
+    static func onPrimaryUIColor(hex: String?) -> UIColor {
+        uiColor(hex: onPrimaryHex(hex))!
+    }
+
+    static func onPrimary(color primary: Color) -> Color {
+        let (r, g, b) = rgbChannels(color: primary)
+        return onPrimaryIsDark(r: r, g: g, b: b) ? onPrimaryDark : onPrimaryLight
+    }
+
+    private static func onPrimaryIsDark(r: Int, g: Int, b: Int) -> Bool {
+        let y = 0.2126 * srgbLinearChannel(r) + 0.7152 * srgbLinearChannel(g) + 0.0722 * srgbLinearChannel(b)
+        let vsWhite = 1.05 / (y + 0.05)
+        let vsDark = (y + 0.05) / (0.0123 + 0.05)
+        return vsDark > vsWhite
+    }
+
+    private static func srgbLinearChannel(_ c: Int) -> Double {
+        let v = Double(c) / 255.0
+        return v <= 0.03928 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4)
+    }
+
+    private static func rgbChannels(color: Color) -> (Int, Int, Int) {
+        let ui = UIColor(color)
+        var r: CGFloat = 0
+        var g: CGFloat = 0
+        var b: CGFloat = 0
+        var a: CGFloat = 0
+        if ui.getRed(&r, green: &g, blue: &b, alpha: &a) {
+            return (
+                min(255, max(0, Int(floor(Double(r) * 255.0 + 0.5)))),
+                min(255, max(0, Int(floor(Double(g) * 255.0 + 0.5)))),
+                min(255, max(0, Int(floor(Double(b) * 255.0 + 0.5))))
+            )
+        }
+        return rgbChannels(hex: neutralHeaderHex)!
     }
 }
 

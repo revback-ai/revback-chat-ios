@@ -20,6 +20,8 @@ struct ListGeometry: Equatable {
 
     /// Допуск на дробные точки раскладки — как Android `EDGE_SLACK_PX`.
     static let slack: CGFloat = 4
+    /// §1.19 `nearBottom` (`widget.js:3087`): до конца ленты строго меньше `48 pt`.
+    static let nearBottomThreshold: CGFloat = 48
 
     var orientation: ListOrientation
     var offsetY: CGFloat
@@ -68,6 +70,9 @@ struct ListGeometry: Equatable {
 
     /// «У конца» = низ последней строки на экране с допуском (§12 пп. 59, 62, 65, 67; Android `isBottomVisible`).
     var atEnd: Bool { fromEnd <= Self.slack }
+
+    /// «У низа» по §1.19 (`nearBottom` в `widget.js`): до конца ленты строго меньше `48 pt`.
+    var nearBottom: Bool { fromEnd < Self.nearBottomThreshold }
 
     /// Верх ленты (строка, визуально верхняя) хотя бы частью на экране (§12 п. 56; Android `isTopVisible`). Видимое окно
     /// `[o, o + H]` в координатах таблицы — одинаково для обеих ориентаций.

@@ -10,14 +10,15 @@
 
   Источник значений — ключи и типы из документации Apple «Privacy manifest files» / «Describing data use in privacy
   manifests»; значения только из списков Apple, иначе отказ валидатора.
-  - NSPrivacyAccessedAPITypes пуст: required-reason API SDK не зовёт (проверяется `nm -u` объектов ядра и
-    Swift-исходниками экрана; id визитёра/установки/сессия — в Keychain, не UserDefaults).
+  - NSPrivacyAccessedAPITypes: UserDefaults (CA92.1) — черновик поля ввода экрана чата; id визитёра/установки/сессия
+    лежат в Keychain.
   - Собираемые данные уходят только на сервер Revback, ради работы чата (AppFunctionality), без трекинга;
     Linked=true — после identify всё привязано к пользователю.
   - Атрибуция: UUID визитёра и установки генерирует и назначает сам SDK → UserID («assigned user or account-level
     ID»); пуш-токен FCM → DeviceID («other device-level ID»). Name/EmailAddress/PhoneNumber — claims JWT от сервера
     интегратора; ядро токен не разбирает, передаёт как есть.
-    CustomerSupport — текст сообщений; PhotosorVideos — фото/видео вложений; OtherUserContent — прочие файлы.
+    CustomerSupport — текст сообщений; PhotosorVideos — фото/видео вложений; OtherUserContent — прочие файлы;
+    AudioData — запись голоса при диктовке (распознавание на сервере, запись не хранится).
   - Произвольные атрибуты setAttributes манифест покрыть не может — их декларирует интегратор.
 -->
 <plist version="1.0">
@@ -27,7 +28,16 @@
 	<key>NSPrivacyTrackingDomains</key>
 	<array/>
 	<key>NSPrivacyAccessedAPITypes</key>
-	<array/>
+	<array>
+		<dict>
+			<key>NSPrivacyAccessedAPIType</key>
+			<string>NSPrivacyAccessedAPICategoryUserDefaults</string>
+			<key>NSPrivacyAccessedAPITypeReasons</key>
+			<array>
+				<string>CA92.1</string>
+			</array>
+		</dict>
+	</array>
 	<key>NSPrivacyCollectedDataTypes</key>
 	<array>
 		<dict>
@@ -117,6 +127,18 @@
 		<dict>
 			<key>NSPrivacyCollectedDataType</key>
 			<string>NSPrivacyCollectedDataTypeDeviceID</string>
+			<key>NSPrivacyCollectedDataTypeLinked</key>
+			<true/>
+			<key>NSPrivacyCollectedDataTypeTracking</key>
+			<false/>
+			<key>NSPrivacyCollectedDataTypePurposes</key>
+			<array>
+				<string>NSPrivacyCollectedDataTypePurposeAppFunctionality</string>
+			</array>
+		</dict>
+		<dict>
+			<key>NSPrivacyCollectedDataType</key>
+			<string>NSPrivacyCollectedDataTypeAudioData</string>
 			<key>NSPrivacyCollectedDataTypeLinked</key>
 			<true/>
 			<key>NSPrivacyCollectedDataTypeTracking</key>

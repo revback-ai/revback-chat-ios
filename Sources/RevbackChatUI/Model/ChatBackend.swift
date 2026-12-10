@@ -2,12 +2,12 @@ import Foundation
 
 /// Отказ загрузки вложения. Отдельный тип нужен потому, что `Result` требует
 /// `Failure: Error`, а `Void` этому не удовлетворяет.
-enum UploadFailure: Error {
-    /// Загрузка сорвалась — §6 строка 126: полоса «Не удалось прикрепить файл», чип снимается.
+enum UploadFailure: Error, Equatable {
+    /// Загрузка сорвалась — §6 строка 126 / §1.21: ошибка загрузки файла.
     case failed
-    /// Загрузку отменили (крестик чипа или `UploadResult.Cancelled` у ядра): чип снимается
-    /// МОЛЧА, полосы отказа быть не должно — пользователь сам это и сделал
-    /// (единое правило с Android: `is UploadResult.Cancelled -> dropChip(chip.id)`).
+    /// Файл отклонил сервер по лимиту размера (`reason == "too_large"`, §1.21).
+    case tooLarge
+    /// Загрузку отменили (`×` на плашке или `UploadResult.Cancelled` у ядра).
     case cancelled
 }
 
@@ -23,6 +23,12 @@ protocol ChatBackend: AnyObject {
     /// Хранит ли модуль историю на диске (`RevbackChatConfig.persistHistory`); `nil` — модуль ещё не настроен.
     /// Читается в момент каждого выбора файла: от неё зависит, пишет ли экран свою копию вложения на диск.
     var persistHistory: Bool? { get }
+
+    /// Ключ канала (`RevbackChatConfig.widgetKey`); `nil` — модуль ещё не настроен (§1.15).
+    var widgetKey: String? { get }
+
+    /// Стабильный `visitor_uuid` из памяти фасада (`RevbackChat.visitorId`); `nil` — до `configure` или чтения с диска (§1.15).
+    var visitorId: String? { get }
 
     /// Наблюдатель получает колбэки УЖЕ на главном потоке.
     var observer: ChatBackendObserver? { get set }
@@ -45,10 +51,6 @@ protocol ChatBackend: AnyObject {
 
     /// §5 п. 9.
     func retry(messageId: String)
-    /// §12 п. 79: повтор нескольких строк СТРОГО по порядку `messageIds` — следующий `retry` ядра
-    /// начинается только после завершения предыдущего. Порядок постановки в очередь ядра (`Outbox.retry`, `seq` под
-    /// `rowMutex`) — порядок, в котором оператор получит сообщения; отдельные параллельные задачи его не гарантируют.
-    func retryAll(messageIds: [String])
     func cancel(messageId: String)
 
     /// §5 п. 3. `completion` зовётся на главном потоке ПО ЗАВЕРШЕНИЮ подгрузки — в том числе
@@ -59,14 +61,19 @@ protocol ChatBackend: AnyObject {
     /// §5 п. 4. Прочитано всё до сейчас.
     func markRead()
 
-    /// §5 п. 6. `completion` зовётся на главном потоке.
-    /// `uploadId` задаёт ЭКРАН — он же id чипа: имя файла ключом быть не может
-    /// (два одинаковых имени из пикера — обычное дело), а ждать возврата из `upload`
-    /// нельзя, чип появляется раньше.
+    /// §1.24: «клиент печатает» оператору (`nil` — сброс троттла после отправки / закрытия экрана).
+    func setTyping(_ draft: String?)
+
+    /// §1.17: распознавание голосовой диктовки (`POST /v1/widget/transcriptions?lang=`); отмена `Task` обрывает запрос.
+    func transcribe(audio: Data, mimeType: String, lang: String) async -> TranscriptionResultRow
+
+    /// §1.21: загрузка вложения в пузыре после «Отправить». `onProgress` и `completion` зовутся на главном потоке.
+    /// `uploadId` задаёт экран (уникальный id элемента очереди).
     /// `localUri` — файл-копия выбранного вложения (§5 п. 7: свой пузырь рисует картинку из него).
     /// `preview` — превью, снятое экраном при выборе файла: уходит в `FileSource.withPreview`; `nil` — без превью.
     func upload(uploadId: String, fileName: String, mime: String, data: Data, localUri: String?,
                 preview: UploadPreview?,
+                onProgress: @escaping (Float) -> Void,
                 completion: @escaping (Result<UploadedAttachment, UploadFailure>) -> Void)
 
     func cancelUpload(uploadId: String)
@@ -98,4 +105,20 @@ protocol ChatBackendObserver: AnyObject {
     /// Экран очистил поле и чипы ещё до вызова (§5 п. 5, оптимистично), поэтому об отмене
     /// нужно сказать полосой — иначе сообщение пропадает молча.
     func backendDidDropSendWithoutAttachments()
+
+    /// §1.9: изменение состояния индикатора «оператор печатает» (`conversation.operatorTyping`).
+    func didChangeOperatorTyping(_ typing: OperatorTypingRow?)
+}
+
+extension ChatBackend {
+    func upload(uploadId: String, fileName: String, mime: String, data: Data, localUri: String?,
+                preview: UploadPreview?,
+                completion: @escaping (Result<UploadedAttachment, UploadFailure>) -> Void) {
+        upload(uploadId: uploadId, fileName: String(fileName), mime: mime, data: data,
+               localUri: localUri, preview: preview, onProgress: { _ in }, completion: completion)
+    }
+}
+
+extension ChatBackendObserver {
+    func didChangeOperatorTyping(_ typing: OperatorTypingRow?) {}
 }

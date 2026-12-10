@@ -23,7 +23,7 @@ enum ListTrace {
 }
 
 /// Всё, что `MessageList` отдаёт таблице на каждой отрисовке, — ЗНАЧЕНИЯМИ (без устаревших
-/// замыканий, §12 п. 53), плюс тестовые крючки.
+/// замыканий, §12 п. 53), плюс тестовые крючки и состояния §§1.5, 1.9, 1.18, 1.19, 1.20.
 struct MessageListInput {
     var rows: [BubbleRow]
     var headerColorHex: String
@@ -42,14 +42,26 @@ struct MessageListInput {
     var onScrollToEndDecided: (() -> Void)? = nil
     /// Тест: прокрутка к началу без жеста засчитана касанием (`LoadMoreGate.topObserved`).
     var onTopTouch: (() -> Void)? = nil
+    /// §1.20: идёт подгрузка более ранних сообщений (`loadMore()`).
+    var isLoadingMore: Bool = false
+    /// §§1.5, 1.6: приветствие с быстрыми кнопками на пустой ленте (или при новом старте §1.22).
+    var welcome: WelcomeUiState? = nil
+    /// §1.9: пузырь «Печатает» в самом низу ленты.
+    var operatorTyping: OperatorTypingUiState? = nil
+    /// §1.18: язык и часовой пояс для разделителей дней.
+    var language: String = "ru"
+    var timeZone: TimeZone = .current
+    var now: () -> Date = Date.init
+    /// §1.19: видимость плашки «↓ Новое сообщение» по решению автомата ленты.
+    var onNewMessagePillChange: ((Bool) -> Void)? = nil
 }
 
 /// Координатор ленты — данные таблицы (diffable), делегат таблицы и
 /// прокрутки, применение снимков строк по планам автомата `ListScrollState`, кэш высот, состояние картинок строк,
-/// поводы подгрузки истории (`LoadMoreGate`).
+/// поводы подгрузки истории (`LoadMoreGate`), разделители дней, `.older`, `.typing`, `.intro` и плашка «↓ Новое сообщение».
 ///
-/// Решения — в `ListScrollState`/`ListGeometry`/`Rows.swift`; здесь только перевод событий UIKit в их вызовы и
-/// исполнение планов. «Кто двигал ленту» — из событий делегата, «у конца» — состояние `followsEnd`.
+/// КРИТИЧНО для iOS 16: прямой `table.performBatchUpdates` при diffable data source запрещён — пересчёт высот и
+/// обновление ячеек идут только через `snapshot.reconfigureItems` + `dataSource.apply(snapshot, animatingDifferences: false)`.
 final class MessageTableCoordinator: NSObject, UITableViewDelegate, InvertedTableHost {
 
     let table: InvertedTableView
@@ -68,84 +80,93 @@ final class MessageTableCoordinator: NSObject, UITableViewDelegate, InvertedTabl
     private var animatesScrollToEnd = true
     private var onScrollToEndDecided: (() -> Void)?
     private var onTopTouch: (() -> Void)?
+    private var onNewMessagePillChange: ((Bool) -> Void)?
 
-    /// Строки ленты сверху вниз (без повторов id) и по id.
+    /// Строки-пузыри ленты сверху вниз (без повторов id) и по id.
     private(set) var rows: [BubbleRow] = []
     private var rowsById: [String: BubbleRow] = [:]
+    /// Все элементы таблицы в визуальном порядке сверху вниз (`.older`, `.day`, `.message`, `.intro`, `.typing`).
+    private(set) var feedItems: [FeedItem] = []
+    private var feedItemsById: [String: FeedItem] = [:]
+
     private var tail = RowsTail([])
     /// Обработанный хвост (`RowsTail.remembered(after:)`), `nil` — снимка ещё не было.
     private var seenTail: RowsTail?
     private var primaryHex = Theme.neutralHeaderHex
     private var strings: Strings?
     private var hasMore = false
+    private var isLoadingMore = false
+    private var welcome: WelcomeUiState?
+    private var operatorTyping: OperatorTypingUiState?
+    private var language: String = "ru"
+    private var timeZone: TimeZone = .current
+    private(set) var isNewMessagePillVisible = false
+
     private var lastLoadMoreFinished: Int?
     private var lastReconnects: Int?
     private var appliedOnce = false
-    /// Был `screenShown`: до показа повод подгрузки не проверяется — иначе запрос до показа, сброс гейта
-    /// показом и отказ первой страницы дали бы повтор запроса.
     private var shownOnce = false
-    /// Текущий тап по статус-бару уже дал касание верха. Один тап — один повод, как один жест: страница,
-    /// пришедшая до конца анимации к началу, и досылка верха в её конце — тот же тап, а не новое касание.
     private var statusBarTouchCounted = false
-    /// Первое сообщение на момент тапа по статус-бару. Сменилось к концу анимации
-    /// (страница истории пришла посреди неё) — верх не досылается: лента остаётся на верхе загруженного при тапе.
     private var statusBarTapFirstId: String?
-    /// Идёт запуск анимированной прокрутки (`startScrollAnimation`). Новая `setContentOffset(animated: true)` обрывает
-    /// идущую, и UIKit синхронно зовёт `scrollViewDidEndScrollingAnimation` СТАРОЙ — уже после флага новой; такой конец
-    /// флаг новой не снимает.
     private var startingScrollAnimation = false
 
     /// Состояние картинок строки по позиции в `row.attachments` — часть ключа кэша высот.
     private var imageStates: [String: [ImageSlotState]] = [:]
+    /// §1.11: набор id развёрнутых пользователем длинных ответов (живёт, пока жив экран; очищается при опустошении ленты).
+    private(set) var expandedIds: Set<String> = []
     private var actions: CellActions?
     private var actionsModel: ObjectIdentifier?
 
-    /// Идёт своё обновление (`update`, перемер) — проверки повода из прохода раскладки ждут его конца (§12 п. 56).
+    /// Объявитель VoiceOver (`.announcement`) для `.older` (§1.20) и `.typing` (§1.9); подменяем в тестах.
+    var announceVoiceOver: (String) -> Void = { text in
+        guard !text.isEmpty else { return }
+        UIAccessibility.post(notification: .announcement, argument: text)
+    }
+
     private var updating = 0
-    /// Смена вьюпорта между `tableViewportWillChange` и `…DidChange`: якорь до смены.
     private var viewportChange: AnchorSnapshot?
-    /// Якорь, снятый ДО смены размера `bounds` (`tableSizeWillChange`), и размер, при котором снят. Годен для
-    /// `tableViewportWillChange`, только если этот размер — прежний размер раскладки.
     private var preResize: (size: CGSize, anchor: AnchorSnapshot)?
     private var lastContentHeight: CGFloat?
     private var lastLegibility: UILegibilityWeight?
     private var lastSizeCategory: UIContentSizeCategory?
     private var rowResizeScheduled = false
+    private var pendingResizeIds: Set<String> = []
     private var traitsCheckScheduled = false
 
-    /// Тест: сколько раз лента оборвала торможение. В процессе тестов пакета настоящего торможения нет — обрыв
-    /// иначе не наблюдаем.
     private(set) var abortedDecelerations = 0
-
-    /// Тест-сторож зависания: строка, реально попавшая на экран (`willDisplay`).
     var onWillDisplayRow: ((IndexPath) -> Void)?
 
     var orientation: ListOrientation { table.orientation }
-
-    /// Смещения не от ленты (см. `ListScrollState.unownedOffsetCount`).
     var unownedOffsetCount: Int { scrollState.unownedOffsetCount }
 
     init(table: InvertedTableView) {
         self.table = table
         super.init()
         table.register(MessageCell.self, forCellReuseIdentifier: MessageCell.reuseIdentifier)
+        table.register(DaySeparatorCell.self, forCellReuseIdentifier: DaySeparatorCell.reuseIdentifier)
+        table.register(OlderHistoryCell.self, forCellReuseIdentifier: OlderHistoryCell.reuseIdentifier)
+        table.register(OperatorTypingCell.self, forCellReuseIdentifier: OperatorTypingCell.reuseIdentifier)
+        table.register(WelcomeIntroCell.self, forCellReuseIdentifier: WelcomeIntroCell.reuseIdentifier)
+
         dataSource = UITableViewDiffableDataSource<Int, String>(tableView: table) { [weak self] table, indexPath, id in
-            let cell = table.dequeueReusableCell(withIdentifier: MessageCell.reuseIdentifier, for: indexPath)
-            if let self, let cell = cell as? MessageCell, let row = self.rowsById[id] {
-                self.configure(cell, row: row)
+            guard let self, let item = self.feedItemsById[id] else {
+                return table.dequeueReusableCell(withIdentifier: MessageCell.reuseIdentifier, for: indexPath)
             }
-            return cell
+            return self.dequeueAndConfigureCell(in: table, at: indexPath, item: item)
         }
         dataSource.defaultRowAnimation = .none
         table.delegate = self
         table.host = self
     }
 
+    func indexPath(forRowId id: String) -> IndexPath? {
+        dataSource.indexPath(for: id)
+    }
+
     // MARK: - Обновление
 
-    /// Порядок фиксирован — (1) страховка жеста; (2) цвет/локаль; (3) строки (план, `apply`, восстановление);
-    /// (4) `hasMore`, `loadMoreFinished`, `reconnects` и проверка повода. Иначе завершение страницы, пришедшее вместе
-    /// со строками, проверило бы повод по геометрии ДО вставки (§12 п. 56, «перелёт»).
+    /// Порядок фиксирован — (1) страховка жеста; (2) цвет/локаль; (3) строки и вспомогательные элементы таблицы
+    /// (план, `apply`, восстановление); (4) `hasMore`, `loadMoreFinished`, `reconnects` и проверка повода.
     func update(input: MessageListInput) {
         updating += 1
         defer { updating -= 1 }
@@ -156,33 +177,86 @@ final class MessageTableCoordinator: NSObject, UITableViewDelegate, InvertedTabl
         animatesScrollToEnd = input.animatesScrollToEnd
         onScrollToEndDecided = input.onScrollToEndDecided
         onTopTouch = input.onTopTouch
+        onNewMessagePillChange = input.onNewMessagePillChange
 
         // (1)
         runGestureLost()
 
-        // (2) Цвет канала высоты не меняет; локаль — меняет («Не поддерживается», «Вложение»): кэш заново.
+        // (2) Цвет канала высоты не меняет; локаль/таймзона — меняет тексты и кэш высот.
         var reconfigureVisible = false
         if input.headerColorHex != primaryHex {
             primaryHex = input.headerColorHex
             reconfigureVisible = appliedOnce
         }
-        if input.strings != strings {
+        if input.strings != strings || input.language != language || input.timeZone != timeZone {
             if strings != nil { heights.removeAll() }
             strings = input.strings
+            language = input.language
+            timeZone = input.timeZone
             reconfigureVisible = appliedOnce
+        }
+
+        let oldHasMore = hasMore
+        let oldLoadingMore = isLoadingMore
+        let oldWelcome = welcome
+        let oldTyping = operatorTyping
+
+        isLoadingMore = input.isLoadingMore
+        welcome = input.welcome
+        operatorTyping = input.operatorTyping
+
+        // §1.20: во время подгрузки объявить текст строки для VoiceOver.
+        if input.hasMore, input.isLoadingMore, !oldLoadingMore, !input.strings.loadingEarlier.isEmpty {
+            announceVoiceOver(input.strings.loadingEarlier)
+        }
+        // §1.9: объявление «… печатает…» при появлении или смене подписи отправителя.
+        if let typingLabel = input.operatorTyping?.accessibilityLabel,
+           !typingLabel.isEmpty,
+           typingLabel != oldTyping?.accessibilityLabel {
+            announceVoiceOver(typingLabel)
         }
 
         // (3)
         let newRows = Self.deduplicated(input.rows)
+        let newFeedItems = Self.makeFeedItems(
+            rows: newRows,
+            hasMore: input.hasMore,
+            isLoadingMore: input.isLoadingMore,
+            welcome: input.welcome,
+            operatorTyping: input.operatorTyping,
+            language: input.language,
+            timeZone: input.timeZone,
+            now: input.now(),
+            strings: input.strings
+        )
+        let typingAppeared = (oldTyping == nil && input.operatorTyping != nil)
+        let bottomAuxChanged = (oldTyping != input.operatorTyping) || (oldWelcome != input.welcome)
+
         if !appliedOnce || newRows != rows {
-            applyRows(newRows, reconfigureVisible: reconfigureVisible)
+            applyRows(
+                newRows,
+                newFeedItems: newFeedItems,
+                bottomAuxChanged: bottomAuxChanged,
+                reconfigureVisible: reconfigureVisible
+            )
+        } else if newFeedItems != feedItems {
+            let onlyOlderLoadingToggled = Self.isOnlyOlderLoadingToggle(old: feedItems, new: newFeedItems)
+            if onlyOlderLoadingToggled && !reconfigureVisible {
+                updateOlderLoadingInPlace(newFeedItems: newFeedItems, isLoading: input.isLoadingMore)
+            } else {
+                applyAuxiliaryChange(
+                    newFeedItems: newFeedItems,
+                    typingAppeared: typingAppeared,
+                    reconfigureVisible: reconfigureVisible
+                )
+            }
         } else if reconfigureVisible {
             reconfigureRows(ids: visibleIds())
         }
 
-        // (4)
+        // (4) Повод подгрузки проверяется СТРОГО после применения строк к таблице.
         var check = false
-        if input.hasMore != hasMore {
+        if input.hasMore != oldHasMore {
             hasMore = input.hasMore
             gate.hasMoreChanged()
             check = true
@@ -198,13 +272,13 @@ final class MessageTableCoordinator: NSObject, UITableViewDelegate, InvertedTabl
         if check { checkLoadMore() }
     }
 
-    /// §12 п. 52: новый показ (и повторный `onAppear` того же вью) — гейт заново, `followsEnd`, лента в конец без
-    /// анимации.
+    /// §12 п. 52: новый показ (и повторный `onAppear` того же вью) — гейт заново, `followsEnd`, лента в конец без анимации.
     func screenShown() {
         gate = LoadMoreGate()
         statusBarTouchCounted = false
         shownOnce = true
         scrollState.shown()
+        setNewMessagePillVisible(false)
         if !rows.isEmpty { seenTail = RowsTail(rows) }
         updating += 1
         table.layoutIfNeeded()
@@ -215,9 +289,38 @@ final class MessageTableCoordinator: NSObject, UITableViewDelegate, InvertedTabl
         checkLoadMore(g)
     }
 
-    // MARK: - Строки
+    /// §1.19: нажатие на плашку «↓ Новое сообщение» — плашка гаснет, лента прокручивается к концу.
+    func scrollToBottomFromNewMessagePill() {
+        setNewMessagePillVisible(false)
+        let g = geometry()
+        let shouldAnimate = animatesScrollToEnd && !UIAccessibility.isReduceMotionEnabled
+        if scrollState.requestUserScrollToEnd(geometry: g, animated: shouldAnimate) {
+            startScrollAnimation(to: g.endOffset)
+        } else {
+            settleAtEnd()
+        }
+    }
 
-    /// Повтор id в одном снимке (ядро не должно, но diffable на нём падает) — первое вхождение, `NSLog`.
+    private func setNewMessagePillVisible(_ visible: Bool) {
+        guard isNewMessagePillVisible != visible else { return }
+        isNewMessagePillVisible = visible
+        let callback = onNewMessagePillChange
+        if let callback {
+            DispatchQueue.main.async {
+                callback(visible)
+            }
+        }
+    }
+
+    private func dismissNewMessagePillIfNearBottom(_ g: ListGeometry? = nil) {
+        guard isNewMessagePillVisible else { return }
+        if scrollState.followsEnd || (g ?? geometry()).nearBottom {
+            setNewMessagePillVisible(false)
+        }
+    }
+
+    // MARK: - Сборка и применение строк
+
     static func deduplicated(_ rows: [BubbleRow]) -> [BubbleRow] {
         var seen = Set<String>()
         var out: [BubbleRow] = []
@@ -230,29 +333,100 @@ final class MessageTableCoordinator: NSObject, UITableViewDelegate, InvertedTabl
         return out
     }
 
-    /// Идентификаторы в порядке таблицы: `.inverted` — индекс 0 = новейшая (визуально внизу).
-    private func tableIds(_ rows: [BubbleRow]) -> [String] {
-        orientation == .inverted ? rows.reversed().map(\.id) : rows.map(\.id)
+    /// Собирает все строки таблицы в визуальном порядке сверху вниз (§§1.4–1.6, 1.9, 1.18, 1.20):
+    /// `.older` (при `hasMore`) → `.day` + `.message` → `.intro` (`welcome`) → `.typing` (`operatorTyping`).
+    static func makeFeedItems(
+        rows: [BubbleRow],
+        hasMore: Bool,
+        isLoadingMore: Bool,
+        welcome: WelcomeUiState?,
+        operatorTyping: OperatorTypingUiState?,
+        language: String,
+        timeZone: TimeZone,
+        now: Date,
+        strings: Strings
+    ) -> [FeedItem] {
+        var items: [FeedItem] = []
+        items.reserveCapacity(rows.count + 6)
+        if hasMore && !rows.isEmpty {
+            items.append(.older(isLoading: isLoadingMore))
+        }
+        let todayLabel = strings.today.isEmpty ? L10n.string(.today, language: language) : strings.today
+        let yesterdayLabel = strings.yesterday.isEmpty ? L10n.string(.yesterday, language: language) : strings.yesterday
+        let dayEntries = DaySeparators.withDaySeparators(
+            items: rows,
+            sentAtOf: \.sentAt,
+            now: now,
+            locale: DaySeparators.locale(for: language),
+            timeZone: timeZone,
+            todayStr: todayLabel,
+            yesterdayStr: yesterdayLabel
+        )
+        for entry in dayEntries {
+            switch entry {
+            case .separator(let key, _, let label):
+                items.append(.day(id: "__revback_day_\(key)__", label: label))
+            case .item(let bubble):
+                items.append(.message(bubble))
+            }
+        }
+        if let welcome {
+            items.append(.intro(welcome))
+        }
+        if let operatorTyping {
+            items.append(.typing(operatorTyping))
+        }
+        return items
     }
 
-    private func applyRows(_ newRows: [BubbleRow], reconfigureVisible: Bool) {
+    /// Идентификаторы в порядке таблицы: у `.inverted` индекс 0 — самый нижний визуально элемент (`.typing` или последнее сообщение),
+    /// максимальный индекс — самый верхний визуально элемент (`.older` или верхняя плашка дня).
+    private func tableIds(_ items: [FeedItem]) -> [String] {
+        orientation == .inverted ? items.reversed().map(\.id) : items.map(\.id)
+    }
+
+    private func applyRows(
+        _ newRows: [BubbleRow],
+        newFeedItems: [FeedItem],
+        bottomAuxChanged: Bool,
+        reconfigureVisible: Bool
+    ) {
         let oldRows = rows
-        let oldById = rowsById
+        let oldRowsById = rowsById
+        let oldFeedById = feedItemsById
+        let oldSeen = seenTail
         let newTail = RowsTail(newRows)
         let before = geometry()
         let anchor = anchorSnapshot()
         let onlyPrepended = ListScrollState.onlyPrepended(old: oldRows, new: newRows)
-        let decision = scrollState.planRows(seen: seenTail, tail: newTail, whole: before.wholeListVisible,
-                                            onlyPrepended: onlyPrepended, animates: animatesScrollToEnd)
-        // §12 п. 62: лента опустела (приветствие не в счёт) — сброс гейта один раз на переходе; §12 п. 63:
-        // следующая непустая лента — первый показ (`.end` без анимации), а не решение по хвосту прежнего визитёра.
+        let decision = scrollState.planRows(
+            seen: oldSeen,
+            tail: newTail,
+            whole: before.wholeListVisible,
+            onlyPrepended: onlyPrepended,
+            animates: animatesScrollToEnd
+        )
+
         if newTail.firstMessageId == nil, tail.firstMessageId != nil {
             gate.listEmptied()
             seenTail = nil
+            expandedIds.removeAll()
+            setNewMessagePillVisible(false)
         } else if !(seenTail == nil && newRows.isEmpty) {
-            // Пустой первый снимок первым не считается: первые строки после него — тоже показ (`.end` без анимации).
             seenTail = newTail.remembered(after: seenTail)
         }
+
+        // §1.19 Плашка «↓ Новое сообщение» вешается на решение автомата ленты:
+        // у низа или своё сообщение → докрутка без плашки; новый чужой ответ не у низа → плашка без рывка ленты.
+        if newRows.isEmpty || decision.decidedScroll || decision.plan == .end || scrollState.followsEnd {
+            setNewMessagePillVisible(false)
+        } else if let oldSeen,
+                  let lastRow = newRows.last,
+                  !lastRow.isMine,
+                  !oldSeen.ids.contains(lastRow.id) {
+            setNewMessagePillVisible(true)
+        }
+
         if decision.decidedScroll { onScrollToEndDecided?() }
         if decision.abortDeceleration { abortDeceleration() }
 
@@ -262,40 +436,133 @@ final class MessageTableCoordinator: NSObject, UITableViewDelegate, InvertedTabl
         rows = newRows
         rowsById = byId
         tail = newTail
-        imageStates = Self.keptImageStates(imageStates, old: oldById, new: byId)
+        imageStates = Self.keptImageStates(imageStates, old: oldRowsById, new: byId)
 
-        var snapshot = NSDiffableDataSourceSnapshot<Int, String>()
-        snapshot.appendSections([0])
-        snapshot.appendItems(tableIds(newRows), toSection: 0)
-        var reconfigure = Set(newRows.compactMap { r -> String? in
-            guard let old = oldById[r.id], old != r else { return nil }
-            return r.id
-        })
-        if reconfigureVisible { reconfigure.formUnion(visibleIds().filter { byId[$0] != nil }) }
-        if !reconfigure.isEmpty { snapshot.reconfigureItems(Array(reconfigure)) }
+        var feedById: [String: FeedItem] = [:]
+        feedById.reserveCapacity(newFeedItems.count)
+        for item in newFeedItems { feedById[item.id] = item }
+        feedItems = newFeedItems
+        feedItemsById = feedById
 
-        scrollState.beginProgrammatic()
-        UIView.performWithoutAnimation {
-            dataSource.apply(snapshot, animatingDifferences: false)
-            // Перенастроенная строка могла сменить высоту — перемер без перезагрузки.
-            if !reconfigure.isEmpty { table.performBatchUpdates(nil) }
-        }
-        table.layoutIfNeeded()
-        scrollState.endProgrammatic()
+        applyDiffableSnapshot(
+            items: newFeedItems,
+            oldById: oldFeedById,
+            newById: feedById,
+            reconfigureVisible: reconfigureVisible
+        )
         appliedOnce = true
         ListTrace.log("rows \(oldRows.count)→\(newRows.count) plan=\(decision.plan) follows=\(scrollState.followsEnd)")
 
-        execute(decision.plan, anchor: anchor)
+        let effectivePlan: UpdatePlan = (decision.plan == .keep && bottomAuxChanged) ? .anchor : decision.plan
+        execute(effectivePlan, anchor: anchor)
         storeVisibleHeights()
         handle(decision.gate)
         let g = geometry()
+        dismissNewMessagePillIfNearBottom(g)
         observeTop(g, byScroll: false)
         checkLoadMore(g)
     }
 
+    /// Обновление вспомогательных строк (`.older`, `.typing`, `.intro`, `.day`) при неизменных сообщениях `rows`:
+    /// - появление `.typing` у низа (`followsEnd`) докручивает к нему, а при чтении выше — сохраняет якорь чтения и не зовёт плашку;
+    /// - изменение/исчезновение `.older` при `hasMore == false` сохраняет якорь чтения без скачка.
+    private func applyAuxiliaryChange(
+        newFeedItems: [FeedItem],
+        typingAppeared: Bool,
+        reconfigureVisible: Bool
+    ) {
+        let oldFeedById = feedItemsById
+        let anchor = anchorSnapshot()
+
+        var feedById: [String: FeedItem] = [:]
+        feedById.reserveCapacity(newFeedItems.count)
+        for item in newFeedItems { feedById[item.id] = item }
+        feedItems = newFeedItems
+        feedItemsById = feedById
+
+        applyDiffableSnapshot(
+            items: newFeedItems,
+            oldById: oldFeedById,
+            newById: feedById,
+            reconfigureVisible: reconfigureVisible
+        )
+        appliedOnce = true
+
+        if typingAppeared {
+            if !scrollState.interacting && scrollState.followsEnd {
+                execute(.anchorThenEnd(animated: animatesScrollToEnd), anchor: anchor)
+            } else {
+                execute(.anchor, anchor: anchor)
+            }
+        } else if scrollState.statusBarScrolling {
+            execute(.keep, anchor: anchor)
+        } else {
+            let plan = scrollState.planRowResize()
+            execute(plan, anchor: anchor)
+        }
+        storeVisibleHeights()
+        let g = geometry()
+        dismissNewMessagePillIfNearBottom(g)
+        observeTop(g, byScroll: false)
+        checkLoadMore(g)
+    }
+
+    private static func isOnlyOlderLoadingToggle(old: [FeedItem], new: [FeedItem]) -> Bool {
+        guard old.count == new.count, !old.isEmpty else { return false }
+        guard case .older(let a) = old[0], case .older(let b) = new[0], a != b else { return false }
+        return Array(old.dropFirst()) == Array(new.dropFirst())
+    }
+
+    /// Переключает видимость спиннера и текста в `.older` без изменения высоты строки и без обрыва идущих анимаций прокрутки.
+    private func updateOlderLoadingInPlace(newFeedItems: [FeedItem], isLoading: Bool) {
+        var feedById: [String: FeedItem] = [:]
+        feedById.reserveCapacity(newFeedItems.count)
+        for item in newFeedItems { feedById[item.id] = item }
+        feedItems = newFeedItems
+        feedItemsById = feedById
+
+        let activeStrings = strings ?? L10n.strings(language: language)
+        if let ip = dataSource.indexPath(for: FeedItem.olderRowId),
+           let cell = table.cellForRow(at: ip) as? OlderHistoryCell {
+            cell.configure(isLoading: isLoading, text: activeStrings.loadingEarlier, primaryHex: primaryHex)
+        }
+    }
+
+    private func applyDiffableSnapshot(
+        items: [FeedItem],
+        oldById: [String: FeedItem],
+        newById: [String: FeedItem],
+        reconfigureVisible: Bool
+    ) {
+        let widthBefore = effectiveTableWidth
+        var snapshot = NSDiffableDataSourceSnapshot<Int, String>()
+        snapshot.appendSections([0])
+        snapshot.appendItems(tableIds(items), toSection: 0)
+        var reconfigure = Set(items.compactMap { item -> String? in
+            guard let old = oldById[item.id], old != item else { return nil }
+            return item.id
+        })
+        if reconfigureVisible {
+            reconfigure.formUnion(visibleIds().filter { newById[$0] != nil })
+        }
+        if !reconfigure.isEmpty {
+            snapshot.reconfigureItems(Array(reconfigure))
+        }
+
+        scrollState.beginProgrammatic()
+        UIView.performWithoutAnimation {
+            dataSource.apply(snapshot, animatingDifferences: false)
+        }
+        table.layoutIfNeeded()
+        scrollState.endProgrammatic()
+        if abs(effectiveTableWidth - widthBefore) > 0.5, effectiveTableWidth > 0 {
+            remeasureForWidth()
+        }
+    }
+
     /// Перенастроить строки на месте (цвет, локаль, картинки после возврата связи) и перемерить.
     private func reconfigureRows(ids: [String]) {
-        let present = ids.filter { rowsById[$0] != nil }
+        let present = ids.filter { feedItemsById[$0] != nil }
         guard !present.isEmpty else { return }
         updating += 1
         defer { updating -= 1 }
@@ -306,13 +573,13 @@ final class MessageTableCoordinator: NSObject, UITableViewDelegate, InvertedTabl
         scrollState.beginProgrammatic()
         UIView.performWithoutAnimation {
             dataSource.apply(snapshot, animatingDifferences: false)
-            table.performBatchUpdates(nil)
         }
         table.layoutIfNeeded()
         scrollState.endProgrammatic()
         execute(plan, anchor: anchor)
         storeVisibleHeights()
         let g = geometry()
+        dismissNewMessagePillIfNearBottom(g)
         observeTop(g, byScroll: false)
         checkLoadMore(g)
     }
@@ -322,14 +589,18 @@ final class MessageTableCoordinator: NSObject, UITableViewDelegate, InvertedTabl
     private func execute(_ plan: UpdatePlan, anchor: AnchorSnapshot?) {
         switch plan {
         case .keep:
-            // У `.inverted` старшие строки встают выше видимых — смещение не трогаем. Запасной ход `.normal`:
-            // вставка сверху сдвигает видимое — восстановление якоря.
-            if orientation == .normal { restoreAnchor(anchor, assign: scrollState.interacting) }
+            if orientation == .normal {
+                restoreAnchor(anchor, assign: scrollState.interacting)
+            } else {
+                // Если исчезла верхняя строка `.older` и смещение вышло за новый `startOffset`, поджимаем в пределы.
+                let g = geometry()
+                let clamped = g.clamped(g.offsetY)
+                if abs(clamped - g.offsetY) > 0.5 {
+                    setOffset(clamped, assign: scrollState.interacting)
+                }
+            }
             scrollState.contentSettled(geometry: geometry())
         case .anchor:
-            // Анимацию к началу по статус-бару не обрываем — она доедет, её конец досылает верх.
-            // Под пальцем/флингом — присвоением (не рвёт торможение); иначе `setContentOffset(animated: false)` —
-            // он же останавливает анимацию прокрутки, если она ещё идёт.
             if !scrollState.statusBarScrolling { restoreAnchor(anchor, assign: scrollState.interacting) }
             scrollState.contentSettled(geometry: geometry())
         case .end:
@@ -340,13 +611,9 @@ final class MessageTableCoordinator: NSObject, UITableViewDelegate, InvertedTabl
         }
     }
 
-    /// Якорь читателя — первая видимая строка без приветствия, уцелевшая в новом наборе (удалена — соседняя).
-    /// Две итерации: после первой раскладки нового положения строки ниже якоря могли смениться с оценки на настоящую
-    /// высоту.
     private func restoreAnchor(_ anchor: AnchorSnapshot?, assign: Bool) {
-        guard let anchor, let pick = anchor.pickAnchor(surviving: Set(rowsById.keys)),
+        guard let anchor, let pick = anchor.pickAnchor(surviving: Set(feedItemsById.keys)),
               let indexPath = dataSource.indexPath(for: pick.id) else {
-            // Ничего видимого не уцелело — в пределы ленты.
             let g = geometry()
             let clamped = g.clamped(g.offsetY)
             if abs(clamped - g.offsetY) > 0.5 { setOffset(clamped, assign: assign) }
@@ -363,8 +630,6 @@ final class MessageTableCoordinator: NSObject, UITableViewDelegate, InvertedTabl
         }
     }
 
-    /// Своё смещение: под «программно». `assign` — присвоением `contentOffset` (не рвёт торможение), иначе
-    /// `setContentOffset(animated: false)` (останавливает анимацию прокрутки UIKit).
     private func setOffset(_ y: CGFloat, assign: Bool) {
         scrollState.beginProgrammatic()
         let point = CGPoint(x: table.contentOffset.x, y: y)
@@ -376,8 +641,6 @@ final class MessageTableCoordinator: NSObject, UITableViewDelegate, InvertedTabl
         scrollState.endProgrammatic()
     }
 
-    /// В конец без анимации. Две итерации: строки, вставшие на экран, перемеряются с оценки на настоящую высоту, и
-    /// таблица в том же проходе раскладки поправляет смещение (на доли пункта) — конец ставится ещё раз.
     private func settleAtEnd() {
         for _ in 0..<2 {
             let end = geometry().endOffset
@@ -389,8 +652,6 @@ final class MessageTableCoordinator: NSObject, UITableViewDelegate, InvertedTabl
         }
     }
 
-    /// Прокрутка в конец. Анимированная — `setContentOffset(animated: true)`, флаг автомата до
-    /// `scrollViewDidEndScrollingAnimation`; цель совпала с текущим (±0,5) — флага и анимации нет.
     private func scrollToEnd(animated: Bool) {
         let g = geometry()
         guard animated else {
@@ -402,14 +663,12 @@ final class MessageTableCoordinator: NSObject, UITableViewDelegate, InvertedTabl
         }
     }
 
-    /// Анимированная прокрутка к `y` под флагом автомата, уже поставленным вызывающим (к концу / к началу).
     private func startScrollAnimation(to y: CGFloat) {
         startingScrollAnimation = true
         table.setContentOffset(CGPoint(x: table.contentOffset.x, y: y), animated: true)
         startingScrollAnimation = false
     }
 
-    /// Оборвать торможение флинга. Жест закрывает автомат (`DidEndDecelerating` не придёт).
     private func abortDeceleration() {
         abortedDecelerations += 1
         setOffset(table.contentOffset.y, assign: false)
@@ -417,7 +676,6 @@ final class MessageTableCoordinator: NSObject, UITableViewDelegate, InvertedTabl
 
     // MARK: - Геометрия
 
-    /// Геометрия таблицы с рамкой визуально верхней строки ленты.
     func geometry() -> ListGeometry {
         var g = table.geometry
         let count = table.numberOfSections > 0 ? table.numberOfRows(inSection: 0) : 0
@@ -428,15 +686,21 @@ final class MessageTableCoordinator: NSObject, UITableViewDelegate, InvertedTabl
         return g
     }
 
-    /// Снимок видимых строк для якоря. `boundsHeight` — высота вьюпорта ДО смены (клавиатура).
     private func anchorSnapshot(boundsHeight: CGFloat? = nil) -> AnchorSnapshot {
         let frames: [AnchorSnapshot.RowFrame] = (table.indexPathsForVisibleRows ?? []).compactMap { ip in
-            guard let id = dataSource.itemIdentifier(for: ip), let row = rowsById[id] else { return nil }
-            return AnchorSnapshot.RowFrame(id: id, isWelcome: row.isWelcome || id == ChatUiState.welcomeRowId,
-                                           frame: table.rectForRow(at: ip))
+            guard let id = dataSource.itemIdentifier(for: ip), let item = feedItemsById[id] else { return nil }
+            return AnchorSnapshot.RowFrame(
+                id: id,
+                isWelcome: item.isAuxiliaryForAnchor,
+                frame: table.rectForRow(at: ip)
+            )
         }
-        return AnchorSnapshot(orientation: orientation, offsetY: table.contentOffset.y,
-                              boundsHeight: boundsHeight ?? table.bounds.height, rows: frames)
+        return AnchorSnapshot(
+            orientation: orientation,
+            offsetY: table.contentOffset.y,
+            boundsHeight: boundsHeight ?? table.bounds.height,
+            rows: frames
+        )
     }
 
     private func visibleIds() -> [String] {
@@ -445,14 +709,9 @@ final class MessageTableCoordinator: NSObject, UITableViewDelegate, InvertedTabl
 
     // MARK: - Подгрузка истории
 
-    /// Верх ленты стал виден прокруткой без жеста (VoiceOver, статус-бар, фокус) — касание (§12 п. 57); иначе только
-    /// запоминается. `statusBar` — прокрутка к началу по тапу статус-бара: касание засчитывается раз на тап;
-    /// повторное появление верха в том же тапе (страница пришла посреди анимации, конец анимации дослал верх новой
-    /// страницы) гейт только запоминает.
     private func observeTop(_ g: ListGeometry, byScroll: Bool, statusBar: Bool = false) {
         let spent = byScroll && statusBar && statusBarTouchCounted
         if spent {
-            // Журнал отладки: гейт засчитал бы это касанием.
             var probe = gate
             if probe.topObserved(visible: g.topVisible, firstMessageId: tail.firstMessageId, byScroll: true) {
                 ListTrace.log("top by status bar again — tap already counted, first=\(tail.firstMessageId ?? "nil")")
@@ -464,17 +723,18 @@ final class MessageTableCoordinator: NSObject, UITableViewDelegate, InvertedTabl
         }
     }
 
-    /// Повод для `loadMore` по геометрии сейчас. Сам вызов модели — `main.async`: публикация посреди
-    /// отрисовки SwiftUI недопустима.
     func checkLoadMore(_ geometry: ListGeometry? = nil) {
-        guard shownOnce else { return }
+        guard shownOnce, !rows.isEmpty else { return }
         let g = geometry ?? self.geometry()
-        guard gate.shouldLoad(topVisible: g.topVisible, wholeListVisible: g.wholeListVisible, hasMore: hasMore,
-                              firstMessageId: tail.firstMessageId) else { return }
+        guard gate.shouldLoad(
+            topVisible: g.topVisible,
+            wholeListVisible: g.wholeListVisible,
+            hasMore: hasMore,
+            firstMessageId: tail.firstMessageId
+        ) else { return }
         ListTrace.log("loadMore first=\(tail.firstMessageId ?? "nil")")
         DispatchQueue.main.async { [weak self] in
             guard let self, let model = self.model else { return }
-            // Запрос не ушёл (прежний ещё идёт) — повод не потрачен, вернётся по `loadMoreFinished`.
             if !model.loadMore() { self.gate.requestDropped() }
         }
     }
@@ -494,7 +754,6 @@ final class MessageTableCoordinator: NSObject, UITableViewDelegate, InvertedTabl
 
     // MARK: - Жест и страховка
 
-    /// Страховка залипания: `interacting`, а жеста нет — закрыть; ждала докрутка своего — исполнить.
     private func runGestureLost() {
         guard scrollState.interacting else { return }
         perform(scrollState.gestureLost(live: table.gestureLive, geometry: geometry()))
@@ -503,6 +762,7 @@ final class MessageTableCoordinator: NSObject, UITableViewDelegate, InvertedTabl
     private func perform(_ action: DragEndAction) {
         if action.abortDeceleration { abortDeceleration() }
         if let plan = action.plan { execute(plan, anchor: anchorSnapshot()) }
+        dismissNewMessagePillIfNearBottom()
         handle(action.gate)
     }
 
@@ -513,8 +773,6 @@ final class MessageTableCoordinator: NSObject, UITableViewDelegate, InvertedTabl
         handle(scrollState.dragBegan(geometry: geometry()))
     }
 
-    /// Ждёт докрутка своего — флинг отпускания гасится (цель торможения = текущее смещение в пределах
-    /// ленты): торможение UIKit начнётся ПОСЛЕ `DidEndDragging` и оборвало бы анимацию к концу.
     func scrollViewWillEndDragging(_ scrollView: UIScrollView, withVelocity velocity: CGPoint,
                                    targetContentOffset: UnsafeMutablePointer<CGPoint>) {
         guard scrollView === table else { return }
@@ -543,12 +801,13 @@ final class MessageTableCoordinator: NSObject, UITableViewDelegate, InvertedTabl
         runGestureLost()
         let g = geometry()
         let unownedBefore = scrollState.unownedOffsetCount
-        // Смещения, которые таблица делает сама в проходе раскладки или при смене рамки (поджим к краю при росте
-        // вьюпорта), — «программно».
         let kind: ScrollKind = table.isInLayoutPass || table.isResizing
             ? .programmatic : scrollState.scrolled(geometry: g)
         if scrollState.unownedOffsetCount != unownedBefore {
             ListTrace.log("unowned offset #\(scrollState.unownedOffsetCount) y=\(g.offsetY) h=\(g.boundsHeight)")
+        }
+        if kind != .programmatic, g.nearBottom {
+            setNewMessagePillVisible(false)
         }
         observeTop(g, byScroll: kind == .withoutGesture,
                    statusBar: kind == .withoutGesture && scrollState.statusBarScrolling)
@@ -558,15 +817,10 @@ final class MessageTableCoordinator: NSObject, UITableViewDelegate, InvertedTabl
 
     func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
         guard scrollView === table else { return }
-        // Конец прежней анимации, оборванной запуском новой: флаги уже новой — не трогать.
         guard !startingScrollAnimation else {
             ListTrace.log("scroll animation interrupted by a new one — flags kept")
             return
         }
-        // К началу по оценкам высот верх мог не встать — одна досылка, пока флаг «статус-бар» ещё стоит
-        // (прокрутка без жеста, касание засчитывается). Страница пришла посреди анимации (первое сообщение
-        // сменилось с тапа) — досылки нет: верх новой страницы — скачок на страницу вверх; лента остаётся на верхе
-        // загруженного при тапе, старшие сообщения выше, дальше — пальцем.
         if scrollState.statusBarScrolling {
             let g = geometry()
             if tail.firstMessageId != statusBarTapFirstId {
@@ -578,37 +832,40 @@ final class MessageTableCoordinator: NSObject, UITableViewDelegate, InvertedTabl
         let g = geometry()
         let ended = scrollState.scrollAnimationEnded(geometry: g)
         ListTrace.log("scroll animation ended kind=\(String(describing: ended)) y=\(g.offsetY) top=\(g.topVisible)")
+        dismissNewMessagePillIfNearBottom(g)
         if ended == .withoutGesture {
             observeTop(g, byScroll: true, statusBar: true)
         }
         checkLoadMore(g)
     }
 
-    /// Таблица сама к «top» UIKit не прокручивается (`scrollsToTop = false`): тап принимает прокси
-    /// (`ScrollToTopProxyView` — сам себе делегат, зовёт `statusBarTapped`). Здесь — страховка на случай, если
-    /// `scrollsToTop` таблицы кто-то включит.
     func scrollViewShouldScrollToTop(_ scrollView: UIScrollView) -> Bool { false }
 
     // MARK: - UITableViewDelegate
 
     func tableView(_ tableView: UITableView, estimatedHeightForRowAt indexPath: IndexPath) -> CGFloat {
-        guard let id = dataSource.itemIdentifier(for: indexPath), let row = rowsById[id] else {
+        guard let id = dataSource.itemIdentifier(for: indexPath), let item = feedItemsById[id] else {
             return Theme.photoPlaceholderHeight
         }
-        return heights.estimatedHeight(row: row, width: contentWidth, imageStates: states(for: row),
-                                       legibilityWeight: legibility)
+        let rowStates = item.bubbleRow.map(states(for:)) ?? []
+        let expanded = item.bubbleRow.map { expandedIds.contains($0.id) } ?? false
+        return heights.estimatedHeight(
+            item: item,
+            width: contentWidth,
+            imageStates: rowStates,
+            legibilityWeight: legibility,
+            isExpanded: expanded
+        )
     }
 
     func tableView(_ tableView: UITableView, willDisplay cell: UITableViewCell, forRowAt indexPath: IndexPath) {
         onWillDisplayRow?(indexPath)
-        guard let id = dataSource.itemIdentifier(for: indexPath), let row = rowsById[id] else { return }
-        store(height: cell.bounds.height, row: row)
+        guard let id = dataSource.itemIdentifier(for: indexPath), let item = feedItemsById[id] else { return }
+        store(height: cell.bounds.height, item: item)
     }
 
     // MARK: - InvertedTableHost
 
-    /// Снимок видимого по СТАРОМУ вьюпорту — `bounds` ещё прежний. Несколько смен до раскладки — годен первый
-    /// (снят при размере прошлой раскладки); устаревший (раскладки со сменой не было) — заменяется.
     func tableSizeWillChange(to new: CGSize) {
         if let pending = preResize, pending.size == table.lastLayoutSize { return }
         let size = table.bounds.size
@@ -620,12 +877,6 @@ final class MessageTableCoordinator: NSObject, UITableViewDelegate, InvertedTabl
     }
 
     func tableViewportWillChange(from old: CGSize, to new: CGSize) {
-        // Якорь — по вьюпорту ДО смены: снятый до смены `bounds` (здесь `bounds` уже новый, и видимые
-        // строки — строки нового вьюпорта); нет его — по видимым сейчас с прежней высотой (клавиатура: ширина та же).
-        // Смещения прохода раскладки — «программно» по `isInLayoutPass`, свои установки в `…DidChange` — под
-        // `setOffset`; открывать «программно» здесь не нужно (вложенная смена размера затёрла бы непарный счётчик).
-        // Перенастройка ячеек под новую ширину — в `…DidChange` (`cellForRow` здесь сдвигал бы смещение
-        // вне прохода раскладки — «чужое»).
         if let pending = preResize, pending.size == old {
             viewportChange = pending.anchor
         } else {
@@ -643,8 +894,10 @@ final class MessageTableCoordinator: NSObject, UITableViewDelegate, InvertedTabl
         let hadAnimation = scrollState.animatingToEnd || scrollState.statusBarScrolling
         let fresh = old.height <= 0 || old.width <= 0
         if old.width != new.width { remeasureForWidth() }
-        let plan = scrollState.planResize(viewportShrank: !fresh && new.height < old.height,
-                                          viewportGrew: !fresh && new.height > old.height)
+        let plan = scrollState.planResize(
+            viewportShrank: !fresh && new.height < old.height,
+            viewportGrew: !fresh && new.height > old.height
+        )
         ListTrace.log("viewport \(old)→\(new) plan=\(plan) follows=\(scrollState.followsEnd) "
                       + "unowned=\(scrollState.unownedOffsetCount)")
         switch plan {
@@ -658,14 +911,13 @@ final class MessageTableCoordinator: NSObject, UITableViewDelegate, InvertedTabl
         }
         storeVisibleHeights()
         let g = geometry()
+        dismissNewMessagePillIfNearBottom(g)
         observeTop(g, byScroll: false)
         checkLoadMore(g)
     }
 
     func tableLayoutPassFinished() {
         let h = table.contentSize.height
-        // `contentSize` сменился (оценки заменились настоящими высотами) — повод проверки. Посреди своего
-        // обновления — нет: проверит его конец (§12 п. 56).
         if lastContentHeight != h {
             lastContentHeight = h
             if updating == 0, viewportChange == nil, !scrollState.isProgrammatic, appliedOnce { checkLoadMore() }
@@ -680,16 +932,15 @@ final class MessageTableCoordinator: NSObject, UITableViewDelegate, InvertedTabl
     func tableAccessibilityScrolled() {
         let g = geometry()
         scrollState.accessibilityScrolled(geometry: g)
+        dismissNewMessagePillIfNearBottom(g)
         observeTop(g, byScroll: true)
         checkLoadMore(g)
     }
 
-    /// Тап по статус-бару — анимированно к началу ленты; флаг «статус-бар» до конца анимации.
     func statusBarTapped() {
         let g = geometry()
         ListTrace.log("status bar tap y=\(g.offsetY) start=\(g.startOffset) animating=\(scrollState.statusBarScrolling)")
         if scrollState.beginStatusBarScroll(geometry: g) {
-            // Новый тап — новый повод.
             statusBarTouchCounted = false
             statusBarTapFirstId = tail.firstMessageId
             startScrollAnimation(to: g.startOffset)
@@ -698,8 +949,6 @@ final class MessageTableCoordinator: NSObject, UITableViewDelegate, InvertedTabl
 
     // MARK: - Доступность: фокус элемента
 
-    /// Фокус VoiceOver на элементе пузыря строки: строка — крайняя загруженная сверху или снизу, и за ней есть строки →
-    /// прокрутка к ней (соседние загрузятся, следующий свайп их найдёт). Прокрутка без жеста.
     func accessibilityFocused(rowId: String) {
         guard let ip = dataSource.indexPath(for: rowId) else { return }
         let visible = (table.indexPathsForVisibleRows ?? []).map(\.row)
@@ -712,76 +961,167 @@ final class MessageTableCoordinator: NSObject, UITableViewDelegate, InvertedTabl
         table.layoutIfNeeded()
         let g = geometry()
         scrollState.focusScrolled(geometry: g)
+        dismissNewMessagePillIfNearBottom(g)
         observeTop(g, byScroll: true)
         checkLoadMore(g)
     }
 
     // MARK: - Ячейки, картинки, кэш высот
 
-    /// Ширина ленты без боковых safe area — ОДНА для оценки и кэша; ячейка получает ширину таблицы и отступы
-    /// 12 + safe area своей стороны, итог тот же: потолок пузыря `(ширина − 2·12 − safe area) · 0,8`.
     private var sideInsets: UIEdgeInsets {
         (table.superview as? MessageListContainerView)?.sideSafeInsets ?? .zero
     }
 
+    private var effectiveTableWidth: CGFloat {
+        if table.bounds.width > 0 { return table.bounds.width }
+        return table.superview?.bounds.width ?? 0
+    }
+
     var contentWidth: CGFloat {
         let s = sideInsets
-        return max(0, table.bounds.width - s.left - s.right)
+        return max(0, effectiveTableWidth - s.left - s.right)
     }
 
     private var legibility: UILegibilityWeight { BubbleStyle.legibility(table.traitCollection) }
 
     private func states(for row: BubbleRow) -> [ImageSlotState] {
         if let s = imageStates[row.id] { return s }
-        // Фото и видео — у обоих есть состояние картинки; у одних ссылок его нет.
         guard row.attachments.contains(where: { $0.kind != .file }) else { return [] }
         return MessageCell.initialImageStates(row: row, actions: cellActions)
     }
 
-    private func store(height: CGFloat, row: BubbleRow) {
+    private func store(height: CGFloat, item: FeedItem) {
         guard height > 0, contentWidth > 0 else { return }
-        let key = RowHeightCache.contentKey(row: row, imageStates: states(for: row), legibilityWeight: legibility)
-        heights.store(id: row.id, width: contentWidth, key: key, height: height)
+        switch item {
+        case .message(let row):
+            let key = RowHeightCache.contentKey(
+                row: row,
+                imageStates: states(for: row),
+                legibilityWeight: legibility,
+                isExpanded: expandedIds.contains(row.id)
+            )
+            heights.store(id: row.id, width: contentWidth, key: key, height: height)
+        case .older, .day, .intro, .typing:
+            heights.storeAuxiliary(item: item, width: contentWidth, legibilityWeight: legibility, height: height)
+        }
     }
 
     private func storeVisibleHeights() {
         for ip in table.indexPathsForVisibleRows ?? [] {
-            guard let cell = table.cellForRow(at: ip), let id = dataSource.itemIdentifier(for: ip),
-                  let row = rowsById[id] else { continue }
-            store(height: cell.bounds.height, row: row)
+            guard let cell = table.cellForRow(at: ip),
+                  let id = dataSource.itemIdentifier(for: ip),
+                  let item = feedItemsById[id] else { continue }
+            store(height: cell.bounds.height, item: item)
         }
     }
 
-    private func configure(_ cell: MessageCell, row: BubbleRow) {
-        // Переворот содержимого — по ориентации (ячейка о нём не знает).
+    private func cellSideHorizontalInsets() -> (leading: CGFloat, trailing: CGFloat) {
+        let s = sideInsets
+        let rtl = table.effectiveUserInterfaceLayoutDirection == .rightToLeft
+        let leading = MessageCell.listHorizontalPadding + (rtl ? s.right : s.left)
+        let trailing = MessageCell.listHorizontalPadding + (rtl ? s.left : s.right)
+        return (leading, trailing)
+    }
+
+    private func dequeueAndConfigureCell(
+        in table: UITableView,
+        at indexPath: IndexPath,
+        item: FeedItem
+    ) -> UITableViewCell {
+        let mirror: CGAffineTransform = orientation == .inverted ? InvertedTableView.mirrorY : .identity
+        let (leading, trailing) = cellSideHorizontalInsets()
+        let activeStrings = strings ?? L10n.strings(language: language)
+
+        switch item {
+        case .message(let row):
+            let cell = table.dequeueReusableCell(withIdentifier: MessageCell.reuseIdentifier, for: indexPath)
+            if let messageCell = cell as? MessageCell {
+                configureMessageCell(messageCell, row: row, leading: leading, trailing: trailing, strings: activeStrings)
+            }
+            return cell
+
+        case .day(_, let label):
+            let cell = table.dequeueReusableCell(withIdentifier: DaySeparatorCell.reuseIdentifier, for: indexPath)
+            cell.contentView.transform = mirror
+            (cell as? DaySeparatorCell)?.configure(label: label)
+            return cell
+
+        case .older(let isLoading):
+            let cell = table.dequeueReusableCell(withIdentifier: OlderHistoryCell.reuseIdentifier, for: indexPath)
+            cell.contentView.transform = mirror
+            (cell as? OlderHistoryCell)?.configure(
+                isLoading: isLoading,
+                text: activeStrings.loadingEarlier,
+                primaryHex: primaryHex
+            )
+            return cell
+
+        case .typing(let typing):
+            let cell = table.dequeueReusableCell(withIdentifier: OperatorTypingCell.reuseIdentifier, for: indexPath)
+            cell.contentView.transform = mirror
+            (cell as? OperatorTypingCell)?.configure(
+                typing: typing,
+                leadingInset: leading,
+                trailingInset: trailing
+            )
+            return cell
+
+        case .intro(let welcome):
+            let cell = table.dequeueReusableCell(withIdentifier: WelcomeIntroCell.reuseIdentifier, for: indexPath)
+            cell.contentView.transform = mirror
+            let modelRef = model
+            (cell as? WelcomeIntroCell)?.configure(
+                welcome: welcome,
+                primaryHex: primaryHex,
+                listWidth: effectiveTableWidth,
+                leadingInset: leading,
+                trailingInset: trailing,
+                onQuickReply: { [weak modelRef] reply in
+                    DispatchQueue.main.async {
+                        modelRef?.sendQuickReply(reply)
+                    }
+                }
+            )
+            return cell
+        }
+    }
+
+    private func configureMessageCell(
+        _ cell: MessageCell,
+        row: BubbleRow,
+        leading: CGFloat,
+        trailing: CGFloat,
+        strings: Strings
+    ) {
         cell.contentView.transform = orientation == .inverted ? InvertedTableView.mirrorY : .identity
         let actions = cellActions
         let states = MessageCell.initialImageStates(row: row, actions: actions)
-        let s = sideInsets
-        let rtl = table.effectiveUserInterfaceLayoutDirection == .rightToLeft
-        let leading = Theme.listPadding + (rtl ? s.right : s.left)
-        let trailing = Theme.listPadding + (rtl ? s.left : s.right)
-        // Отказ картинки забыт (возврат связи): та же ячейка той же строки держит ссылку и сама не перезапускает
-        // загрузку («показанное не трогаем») — сначала сбросить её вложения. Сверка — с тем, что показывает САМА
-        // ячейка: кэш состояний строки возврат связи уже сбросил (`reloadFailedImages`).
         if cell.bubble.row?.id == row.id,
            Self.failureForgotten(previous: cell.bubble.attachmentsView.slots.map(\.state), now: states) {
             var blank = row
             blank.attachments = []
-            cell.configure(row: blank, primaryHex: primaryHex, strings: strings ?? L10n.strings(language: "ru"),
-                           listWidth: table.bounds.width, leadingInset: leading, trailingInset: trailing,
-                           actions: actions)
+            cell.configure(
+                row: blank,
+                primaryHex: primaryHex,
+                strings: strings,
+                listWidth: effectiveTableWidth,
+                leadingInset: leading,
+                trailingInset: trailing,
+                actions: actions
+            )
         }
-        imageStates[row.id] = states
-        cell.configure(row: row, primaryHex: primaryHex, strings: strings ?? L10n.strings(language: "ru"),
-                       listWidth: table.bounds.width, leadingInset: leading, trailingInset: trailing,
-                       actions: actions)
+        cell.configure(
+            row: row,
+            primaryHex: primaryHex,
+            strings: strings,
+            listWidth: effectiveTableWidth,
+            leadingInset: leading,
+            trailingInset: trailing,
+            actions: actions
+        )
+        imageStates[row.id] = cell.bubble.attachmentsView.slots.map(\.state)
     }
 
-    /// Состояние картинок строк нового снимка: ушедших строк — долой; строки, у которой сменились вложения
-    /// (подтверждение своего меняет `onServer`), — тоже: дальше оно заново по новой строке. Загруженную ячейку
-    /// перенастроит `reconfigureItems`, а незагруженную он не трогает — её оценка высоты считала бы прежнее состояние
-    /// (ссылку), хотя ячейка при показе нарисует картинку.
     static func keptImageStates(_ states: [String: [ImageSlotState]], old: [String: BubbleRow],
                                 new: [String: BubbleRow]) -> [String: [ImageSlotState]] {
         states.filter { id, _ in
@@ -790,18 +1130,10 @@ final class MessageTableCoordinator: NSObject, UITableViewDelegate, InvertedTabl
         }
     }
 
-    /// Было `.failed`, стало не `.failed` на той же позиции — память отказа сброшена.
     static func failureForgotten(previous: [ImageSlotState], now: [ImageSlotState]) -> Bool {
         zip(previous, now).contains { $0 == .failed && $1 != .failed }
     }
 
-    /// Ширина сменилась — ячейки заново под новую ширину и перемер высот строк
-    /// (`performBatchUpdates(nil)` без анимации, как при росте строки: без перенастройки таблица высоты загруженных
-    /// строк не пересчитывает; на новых iOS перемеряет уже `apply` с `reconfigureItems`). Перенастройка —
-    /// `reconfigureItems` снимка, а не обход `visibleCells`: он достаёт и ЗАГОТОВЛЕННЫЕ за краем ячейки (префетч, iOS
-    /// 15+), они выходят на экран без `cellForRow` и остались бы под старую ширину. Незагруженные строки он не трогает.
-    /// Смещения, которые при этом ставит таблица, — «программно». До решения о смене вьюпорта: якорь и конец — по новым
-    /// высотам.
     private func remeasureForWidth() {
         var snapshot = dataSource.snapshot()
         guard !snapshot.itemIdentifiers.isEmpty else { return }
@@ -809,16 +1141,11 @@ final class MessageTableCoordinator: NSObject, UITableViewDelegate, InvertedTabl
         scrollState.beginProgrammatic()
         UIView.performWithoutAnimation {
             dataSource.apply(snapshot, animatingDifferences: false)
-            table.performBatchUpdates(nil)
         }
         table.layoutIfNeeded()
         scrollState.endProgrammatic()
     }
 
-    /// Связь вернулась — память отказов картинок и обложек видео сбрасывается, строки с отказом перенастраиваются (загрузка заново). Кэш состояний этих
-    /// строк сбрасывается тоже: иначе ключ кэша высот у невидимой строки остался бы «ссылкой», и при прокрутке к ней
-    /// оценка разошлась бы с ячейкой. `reconfigureItems` трогает только загруженные ячейки (видимые и заготовленные),
-    /// прочие перезагрузятся при показе (`configure`); перемер — с якорем, как любой рост строки.
     private func reloadFailedImages() {
         model?.forgetImageFailures()
         let failed = imageStates.filter { $0.value.contains(.failed) }.map(\.key)
@@ -827,47 +1154,32 @@ final class MessageTableCoordinator: NSObject, UITableViewDelegate, InvertedTabl
         reconfigureRows(ids: failed)
     }
 
-    /// Исход асинхронной загрузки картинки: состояние строки (ключ кэша высот) и перемер.
     private func imageSettled(rowId: String, index: Int32, state: ImageSlotState) {
         guard let row = rowsById[rowId] else { return }
         let old = states(for: row)
         let new = MessageCell.settling(old, row: row, index: index, state: state)
         imageStates[rowId] = new
         guard new != old else { return }
-        resizeRows()
+        resizeRows(ids: [rowId])
     }
 
-    /// Рост/перемер строки — `performBatchUpdates(nil)` без анимации, план автомата.
-    func resizeRows() {
-        updating += 1
-        let anchor = anchorSnapshot()
-        let plan = scrollState.planRowResize()
-        scrollState.beginProgrammatic()
-        UIView.performWithoutAnimation { table.performBatchUpdates(nil) }
-        table.layoutIfNeeded()
-        scrollState.endProgrammatic()
-        execute(plan, anchor: anchor)
-        storeVisibleHeights()
-        updating -= 1
-        let g = geometry()
-        observeTop(g, byScroll: false)
-        checkLoadMore(g)
+    func resizeRows(ids: [String]? = nil) {
+        reconfigureRows(ids: ids ?? visibleIds())
     }
 
-    /// Высота строки сменилась по трейту ячейки («Жирный шрифт») — сигнал приходит посреди раскладки, перемер —
-    /// следующим оборотом, один на все ячейки.
-    private func scheduleRowResize() {
+    private func scheduleRowResize(id: String) {
+        pendingResizeIds.insert(id)
         guard !rowResizeScheduled else { return }
         rowResizeScheduled = true
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.rowResizeScheduled = false
-            self.resizeRows()
+            let ids = Array(self.pendingResizeIds.union(self.visibleIds()))
+            self.pendingResizeIds.removeAll()
+            self.resizeRows(ids: ids)
         }
     }
 
-    /// «Жирный шрифт» (`legibilityWeight`) и категория размера шрифта — пересчёт видимых строк; категория —
-    /// ещё и сброс кэша высот. Смена видна в проходе раскладки, действие — следующим оборотом.
     private func scheduleTraitsCheckIfNeeded() {
         let weight = legibility
         let category = table.traitCollection.preferredContentSizeCategory
@@ -897,9 +1209,7 @@ final class MessageTableCoordinator: NSObject, UITableViewDelegate, InvertedTabl
         return made
     }
 
-    /// Модель — слабо: действия живут в ячейках и координаторе дольше экрана.
     private func makeActions() -> CellActions {
-        // Локальная ссылка живёт только в этом вызове; замыкания держат модель слабо (`[weak model]`).
         let model = self.model
         var a = CellActions(
             retry: { [weak model] id in DispatchQueue.main.async { model?.retry(id: id) } },
@@ -912,16 +1222,34 @@ final class MessageTableCoordinator: NSObject, UITableViewDelegate, InvertedTabl
             previewSession: model?.previewSession ?? "",
             openPreview: { [weak self] item in self?.openPreview(item) },
             imageSettled: { [weak self] id, index, state in self?.imageSettled(rowId: id, index: index, state: state) },
-            accessibilityFocused: { [weak self] id in self?.accessibilityFocused(rowId: id) })
+            accessibilityFocused: { [weak self] id in self?.accessibilityFocused(rowId: id) }
+        )
         a.imageFailed = { [weak model] id, index in model?.imageFailed(messageId: id, index: index) ?? false }
         a.rememberImageFailure = { [weak model] id, index in
             model?.rememberImageFailure(messageId: id, index: index)
         }
-        a.contentHeightChanged = { [weak self] _ in self?.scheduleRowResize() }
-        // Обложки видео — свой кэш и своя память отказов модели.
+        a.contentHeightChanged = { [weak self] id in self?.scheduleRowResize(id: id) }
         a.cachedThumbnail = { [weak model] id, index in model?.cachedThumbnail(messageId: id, index: index) }
         a.thumbnail = { [weak model] id, index in await model?.thumbnail(messageId: id, index: index) }
         a.thumbnailFailed = { [weak model] id, index in model?.thumbnailFailed(messageId: id, index: index) ?? false }
+        a.toggleCopy = { [weak model] id in DispatchQueue.main.async { model?.toggleCopy(messageId: id) } }
+        a.copyMessage = { [weak model] id in DispatchQueue.main.async { model?.copyMessage(id) } }
+        a.retryPending = { [weak model] localId in DispatchQueue.main.async { model?.retryPending(localMessageId: localId) } }
+        a.cancelPendingUpload = { [weak model] localId, itemId in
+            DispatchQueue.main.async { model?.cancelPendingUpload(localMessageId: localId, itemId: itemId) }
+        }
+        a.isExpanded = { [weak self] id in self?.expandedIds.contains(id) ?? false }
+        a.setExpanded = { [weak self] id, expanded in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if expanded {
+                    self.expandedIds.insert(id)
+                } else {
+                    self.expandedIds.remove(id)
+                }
+                self.resizeRows(ids: [id])
+            }
+        }
         return a
     }
 }

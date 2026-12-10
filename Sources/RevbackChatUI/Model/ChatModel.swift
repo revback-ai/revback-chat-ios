@@ -2,62 +2,190 @@ import Combine
 import Foundation
 import UIKit
 
-/// Состояние экрана: получает снимки от `ChatBackend`, держит локальное (черновик, чипы,
-/// транзиентные ошибки, таймеры) и на каждом изменении пересобирает `ChatUiState`
+/// Состояние экрана: получает снимки от `ChatBackend`, держит локальное (черновик, чипы, очередь загрузок в пузырях,
+/// повторы, копирование, тосты, диктовку, таймеры) и на каждом изменении пересобирает `ChatUiState`
 /// чистой функцией `ChatUiState.make(_:)`.
 ///
 /// КОНТРАКТ: все методы зовутся с главного потока. `LiveChatBackend` диспетчеризует туда
 /// колбэки ядра сам (README «Известные ограничения»: делегат приходит НЕ с main).
-/// `@MainActor` намеренно не ставим — язык Swift 5 mode без strict concurrency
-/// (спека §2, строка 24), а изоляция протоколов и замыканий-колбэков этого не переживает.
 final class ChatModel: ObservableObject, ChatBackendObserver {
 
-    // MARK: константы поведения (§5, §6)
+    // MARK: константы поведения (§5, §6, §1.2–§1.24)
 
-    /// §6 строка 124: `Connecting` дольше 3 с — «Нет соединения».
+    /// §1.2 / §6 строка 124: `Connecting` дольше 3 с — «Нет соединения».
     static let connectingGrace: TimeInterval = 3
-    /// §6 строка 124: «Снова в сети» держится 3 с.
-    static let backOnlineDuration: TimeInterval = 3
-    /// §6 строка 126: полоса отказа вложения снимается через 4 с.
+    /// §1.3 / §6 строка 126: полоса отказа вложения снимается через 4 с.
     static let transientErrorDuration: TimeInterval = 4
     /// §5 п. 4: дебаунс прочтения 500 мс.
     static let markReadDebounce: TimeInterval = 0.5
+    /// §1.15: шаг и число попыток дождаться `visitorId` в первые мс после холодного старта.
+    static let visitorPollInterval: TimeInterval = 0.05
+    static let visitorPollAttempts = 80
+
+    static let defaultCopyToPasteboard: (String) -> Bool = { text in
+        UIPasteboard.general.string = text
+        return true
+    }
+
+    // MARK: внутренние типы очереди доставки (§1.21) и диктовки (§1.17)
+
+    private struct DraftOwner: Equatable {
+        let widgetKey: String
+        let visitorId: String
+    }
+
+    private final class TurnGate {
+        private(set) var isCompleted: Bool
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+
+        init(isCompleted: Bool = true) {
+            self.isCompleted = isCompleted
+        }
+
+        func wait() async {
+            guard !isCompleted else { return }
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                if self.isCompleted {
+                    cont.resume()
+                } else {
+                    self.waiters.append(cont)
+                }
+            }
+        }
+
+        func complete() {
+            guard !isCompleted else { return }
+            isCompleted = true
+            let pending = waiters
+            waiters.removeAll()
+            for cont in pending {
+                cont.resume()
+            }
+        }
+    }
+
+    private final class UploadWaiter {
+        private var continuation: CheckedContinuation<Result<UploadedAttachment, UploadFailure>, Never>?
+        private var earlyResult: Result<UploadedAttachment, UploadFailure>?
+        private var resumed = false
+
+        func install(_ cont: CheckedContinuation<Result<UploadedAttachment, UploadFailure>, Never>) {
+            if let early = earlyResult {
+                earlyResult = nil
+                resumed = true
+                cont.resume(returning: early)
+            } else {
+                continuation = cont
+            }
+        }
+
+        func resume(_ result: Result<UploadedAttachment, UploadFailure>) {
+            guard !resumed else { return }
+            if let cont = continuation {
+                continuation = nil
+                resumed = true
+                cont.resume(returning: result)
+            } else {
+                earlyResult = result
+            }
+        }
+    }
+
+    private final class PendingItem {
+        let itemId: String
+        let file: PickedFile
+        var uploadedAttachment: UploadedAttachment?
+        var activeUploadId: String?
+        var activeWaiter: UploadWaiter?
+        var progressPercent: Int = 0
+        var failed: Bool = false
+        var cancelled: Bool = false
+
+        init(itemId: String, file: PickedFile) {
+            self.itemId = itemId
+            self.file = file
+        }
+    }
+
+    private final class PendingSendJob {
+        let localId: String
+        let text: String
+        let createdAt: Date
+        let items: [PendingItem]
+        var prevTurn: TurnGate?
+        var myTurn: TurnGate?
+
+        var delivering: Bool = false
+        var deliveryTask: Task<Void, Never>?
+        var failed: Bool = false
+        var wasRetried: Bool = false
+        var dispatchedToBackend: Bool = false
+        var accepted: Bool = false
+        var acceptedCoreId: String?
+
+        init(localId: String, text: String, createdAt: Date, items: [PendingItem],
+             prevTurn: TurnGate?, myTurn: TurnGate?) {
+            self.localId = localId
+            self.text = text
+            self.createdAt = createdAt
+            self.items = items
+            self.prevTurn = prevTurn
+            self.myTurn = myTurn
+        }
+
+        func releaseTurn() {
+            myTurn?.complete()
+            myTurn = nil
+            prevTurn = nil
+        }
+    }
+
+    private final class VoiceSession {
+        let recorder: VoiceRecording
+        var timerWork: DispatchWorkItem?
+        var transcribeTask: Task<Void, Never>?
+        var stopping: Bool = false
+        var cancelled: Bool = false
+
+        init(recorder: VoiceRecording) {
+            self.recorder = recorder
+        }
+    }
 
     // MARK: публичное
 
     @Published private(set) var ui: ChatUiState
-    /// Счётчик завершённых подгрузок истории (успешных и нет). Лента по его смене заново проверяет повод для
-    /// `loadMore` (§12 п. 56): отброшенный из-за незавершённого запроса повод иначе не вернулся бы.
+    /// Счётчик завершённых подгрузок истории (успешных и нет).
     @Published private(set) var loadMoreFinished = 0
-    /// Счётчик возвратов связи (паритет Android `ChatViewModel.reconnects`, §12 пп. 58, 63, 66): `Connected` после иного
-    /// состояния, когда прежде уже был `Connected` или обрыв (`Offline`/`Failed`). Первое подключение после одних
-    /// `Idle`/`Connecting` и повтор того же `Connected` (снимок при открытии) не считаются. Лента по его смене разрешает
-    /// ещё одну страницу истории при том же первом сообщении — без цикла.
+    /// Счётчик возвратов связи (паритет Android `ChatViewModel.reconnects`, §12 пп. 58, 63, 66).
     @Published private(set) var reconnects = 0
-    /// §6 строка 126 «или следующее действие»: набор текста — тоже действие, полоса отказа
-    /// вложения снимается им же (единое правило с Android: `copy(draft = value, attachNotice = null)`).
-    @Published var draft: String = "" {
-        didSet {
-            guard draft != oldValue else { return }
-            clearTransient()
-            rebuild()
-        }
+
+    /// Пользовательский текст в поле композера. Внешнее присваивание (`$model.draft` или `model.draft = ...`)
+    /// считается вводом пользователя: снимает полосу отказа вложения, зовёт `backend.setTyping` (§1.24)
+    /// и планирует запись черновика через 300 мс (§1.15).
+    /// Программная подстановка (восстановление черновика, диктовка, очистка при отправке и `Reset`) пишет в `_draft` напрямую.
+    var draft: String {
+        get { _draft }
+        set { updateDraft(newValue) }
     }
 
-    /// §5 п. 8: каталог временных файлов просмотрщика — свой у каждого экрана. Экранов
-    /// бывает два сразу, и уборка при закрытии первого не должна трогать файлы второго.
+    /// §5 п. 8: каталог временных файлов просмотрщика — свой у каждого экрана.
     let previewSession = UUID().uuidString
 
     // MARK: зависимости
 
     private let backend: ChatBackend
+    private let language: String
     private let strings: Strings
     private let timeZone: TimeZone
+    private let draftStore: DraftStore
+    private let recorderFactory: () -> VoiceRecording
+    private let voicePermissions: VoicePermissionProviding
+    private let hostHasMicUsageDescription: () -> Bool
+    private let copyToPasteboard: (String) -> Bool
+    private let now: () -> Date
+
     private let images = ImageCache()
-    /// Сырые байты вложений (§5 п. 8). Держим отдельно от `images`: перевод
-    /// `KotlinByteArray → Data` побайтовый и дорогой (§12 п. 3 спеки),
-    /// повторять его на каждый тап по ссылке нельзя. Это не второй LRU
-    /// поверх кэша картинок, а ОДИН последний файл (§12 п. 45, `AttachmentMemoryBudget`).
     private let bytesCache: NSCache<NSString, NSData> = {
         let cache = NSCache<NSString, NSData>()
         cache.countLimit = AttachmentMemoryBudget.viewerFiles
@@ -71,52 +199,72 @@ final class ChatModel: ObservableObject, ChatBackendObserver {
     private var state: ConversationStateRow = .loading
     private var connection: ConnectionRow = .idle
     private var branding: BrandingRow?
+    private var operatorTyping: OperatorTypingRow?
     private var hasMore = false
 
-    // MARK: локальное
+    // MARK: локальное состояние экрана
 
+    private var _draft: String = ""
+    private var draftCursorAtEndTick = 0
     private var chips: [ChipRow] = []
-    /// Поколение экрана: растёт на `Reset`. Подготовка выбранного файла идёт вне главного потока и может закончиться
-    /// уже после смены хозяина переписки — её результат сверяется с поколением, взятым в момент выбора
-    /// (`beginPick`), и при расхождении отбрасывается вместе с записанной копией: плашка и файл прежнего
-    /// пользователя не достаются новому.
+    /// Выбранные файлы над полем по `ChipRow.id`: хранятся до «Отправить» без старта загрузки (§1.12, §1.21).
+    private var chipFiles: [String: PickedFile] = [:]
+    private var chipSeq = 0
+
     private var pickGeneration = 0
-    /// §12 п. 73: id строк, которые родила отправка (возврат `send()`) или повтор (`retry`) С ЭТОГО экрана. Живёт с
-    /// экраном. По нему своё — «отправлено здесь», даже если экран впервые увидел строку уже `Sent`: статус становится
-    /// `Sent` по 202 за одно RTT, и при занятом главном потоке снимок `Sending` мог не дойти до отрисовки. Эхо с
-    /// другого устройства сюда не попадает; свои из очереди прошлой сессии покрывает статус (`Sending`/`Failed`).
+    /// §12 п. 73: id строк, отправленных (или повторённых) с этого экрана.
     private var sentHereIds: Set<String> = []
+    /// §1.8: отдельный набор id сообщений ядра, для которых пользователь нажал «Повторить».
+    private var retryingIds: Set<String> = []
+    private var sawSendingForRetry: Set<String> = []
+
+    private let quickReplyGuard = QuickReplyGuard()
+
+    /// §1.21: очередь отправок и локальных пузырей с файлами.
+    private var activePendingJobs: [PendingSendJob] = []
+    private var pendingBubbles: [PendingBubbleState] = []
+    private var coreIdToLocalKey: [String: String] = [:]
+    private var localKeyToCoreId: [String: String] = [:]
+    private var ingestTurn = TurnGate(isCompleted: true)
+    private var pendingSeq = 0
+    private var uploadAttemptSeq = 0
+    private var resetGeneration = 0
+
+    /// §1.15: состояние синхронизации и отложенной записи черновика.
+    private var draftSaveTimer: DispatchWorkItem?
+    private var visitorPollTimer: DispatchWorkItem?
+    private var hasPendingDraftSave = false
+    private var userTouchedDraft = false
+    private var syncedDraftOwner: DraftOwner?
+    private var lastKnownVisitorId: String?
+
+    /// §1.16, §1.17: копирование, тосты и диктовка.
+    private var activeCopyMessageId: String?
+    private var toast: ToastUiState?
+    private var toastSeq = 0
+    private var toastTimer: DispatchWorkItem?
+    private var voiceState: VoiceUiState?
+    private var activeVoiceSession: VoiceSession?
+    private var cachedHostHasMic = false
+
     private var transientError: TransientError?
     private var connectingOverdue = false
-    private var showBackOnline = false
-    private var wasDisconnected = false
-    /// Связь уже бывала (`Connected`) или рвалась (`Offline`/`Failed`) — следующий `Connected` будет возвратом.
     private var hadLink = false
     private var screenVisible = false
     private var loadingMore = false
-    /// Экран закрыт не уходом с него, а сворачиванием приложения (§5 п. 1): по возврату
-    /// его нужно открыть обратно, а вот «холодный» `willEnterForeground` без своего
-    /// `didEnterBackground` (например, экран показали уже в фоне) открывать ничего не должен.
     private var suspended = false
 
     private var connectingTimer: DispatchWorkItem?
-    private var backOnlineTimer: DispatchWorkItem?
     private var transientTimer: DispatchWorkItem?
     private var markReadTimer: DispatchWorkItem?
 
     private var inflightImages: [String: Task<UIImage?, Never>] = [:]
-    /// Отказы загрузки картинок ленты по `id#index`. Ведётся с главного потока.
     private var failedImages: Set<String> = []
-    /// Обложки видео с сервера — свои запросы в полёте и своя память отказов, ключ `thumb#id#index`.
     private var inflightThumbnails: [String: Task<UIImage?, Never>] = [:]
     private var failedThumbnails: Set<String> = []
-    /// Поколение памяти отказов: растёт при каждом сбросе (`forgetImageFailures`, возврат связи). Отказ обложки
-    /// запоминается, только если поколение не сменилось за время запроса (паритет Android `coverEpoch`).
     private var failureGeneration = 0
     private var lifecycleObservers: [NSObjectProtocol] = []
 
-    /// Отложенная работа модели (выдержка `Connecting`, «Снова в сети», полоса отказа, прочтение): через столько
-    /// секунд выполнить на главном потоке. Подменяют только тесты (§12 п. 79) — ручными часами вместо реальных.
     typealias Scheduler = (TimeInterval, DispatchWorkItem) -> Void
     static let mainScheduler: Scheduler = { delay, work in
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
@@ -126,41 +274,63 @@ final class ChatModel: ObservableObject, ChatBackendObserver {
     init(backend: ChatBackend,
          language: String = L10n.languageCode(preferred: Locale.preferredLanguages),
          timeZone: TimeZone = .current,
-         scheduler: @escaping Scheduler = ChatModel.mainScheduler) {
+         scheduler: @escaping Scheduler = ChatModel.mainScheduler,
+         draftStore: DraftStore = DraftStore(),
+         recorderFactory: @escaping () -> VoiceRecording = { AVVoiceRecorder() },
+         voicePermissions: VoicePermissionProviding = SystemVoicePermissionProvider(),
+         hostHasMicUsageDescription: @escaping () -> Bool = { VoiceConfig.isMicrophoneUsageDeclared() },
+         copyToPasteboard: @escaping (String) -> Bool = ChatModel.defaultCopyToPasteboard,
+         now: @escaping () -> Date = Date.init) {
         self.backend = backend
+        self.language = language
         self.schedule = scheduler
         self.strings = L10n.strings(language: language)
         self.timeZone = timeZone
+        self.draftStore = draftStore
+        self.recorderFactory = recorderFactory
+        self.voicePermissions = voicePermissions
+        self.hostHasMicUsageDescription = hostHasMicUsageDescription
+        self.copyToPasteboard = copyToPasteboard
+        self.now = now
+        self.cachedHostHasMic = hostHasMicUsageDescription()
         self.ui = ChatUiState.make(ChatUiInput(
             messages: [], state: .loading, connection: .idle, branding: nil, hasMore: false,
             draft: "", chips: [], transientError: nil, connectingOverdue: false,
-            showBackOnline: false, timeZone: timeZone, strings: strings
+            timeZone: timeZone, strings: strings, language: language,
+            hostHasMicUsageDescription: cachedHostHasMic
         ))
         backend.observer = self
+        syncDraftOwner()
         observeAppLifecycle()
     }
 
     deinit {
         lifecycleObservers.forEach { NotificationCenter.default.removeObserver($0) }
-        // §5 п. 8: временные файлы просмотрщика живут ровно столько, сколько экран.
-        // Чистится только СВОЙ каталог: общий корень принадлежит и другим экранам.
+        visitorPollTimer?.cancel()
+        draftSaveTimer?.cancel()
+        if let session = activeVoiceSession {
+            session.cancelled = true
+            session.timerWork?.cancel()
+            session.transcribeTask?.cancel()
+            session.recorder.cancel()
+        }
         FilePreviewItem.cleanup(session: previewSession)
     }
 
-    // MARK: фон и возврат приложения (§5 п. 1)
+    // MARK: фон и возврат приложения (§5 п. 1, §1.15)
 
-    /// Сворачивание приложения не даёт ни `onDisappear`, ни `viewDidDisappear` — экран
-    /// остаётся «показанным», а у ядра `conversation.isOpen == true` (`Runtime.kt:332–335`):
-    /// пуши глушатся, счётчик непрочитанного стоит, `markRead` уходит из фона. Поэтому
-    /// беседу закрывает и открывает сама модель по уведомлениям `UIApplication`.
-    ///
-    /// `queue: nil` — блок выполняется синхронно на потоке отправителя, а UIKit шлёт оба
-    /// уведомления с главного (и тест шлёт их оттуда же): лишнего перескока нет.
     private func observeAppLifecycle(center: NotificationCenter = .default) {
+        let resignActive = center.addObserver(
+            forName: UIApplication.willResignActiveNotification, object: nil, queue: nil
+        ) { [weak self] _ in
+            self?.flushDraft()
+        }
         let background = center.addObserver(
             forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: nil
         ) { [weak self] _ in
-            guard let self, self.screenVisible else { return }
+            guard let self else { return }
+            self.flushDraft()
+            guard self.screenVisible else { return }
             self.closeScreen()
             self.suspended = true
         }
@@ -171,48 +341,48 @@ final class ChatModel: ObservableObject, ChatBackendObserver {
             self.suspended = false
             self.screenAppeared()
         }
-        lifecycleObservers = [background, foreground]
+        lifecycleObservers = [resignActive, background, foreground]
     }
 
-    // MARK: жизненный цикл (§5 п. 1)
+    // MARK: жизненный цикл (§5 п. 1, §1.15, §1.17, §1.21, §1.24)
 
     func screenAppeared() {
         if !backend.isConfigured {
-            // Экран встроили ДО `RevbackChat.configure`: подписку ядро буферизует (`RevbackChat.setDelegate`),
-            // а открытие беседы запоминает фасад (§18 п. 250 core-спеки) — экран оживёт сам.
             NSLog("[RevbackChatUI] экран показан до RevbackChat.configure — подписка и беседа встанут сразу после него")
         }
         screenVisible = true
+        cachedHostHasMic = hostHasMicUsageDescription()
+        syncDraftOwner()
+        startVisitorPollIfNeeded()
         backend.open()
         markReadSoon()
+        rebuild()
     }
 
-    /// Уход С ЭКРАНА. Отменяет и «вернуть беседу по возврату приложения»: экран могли убрать,
-    /// пока приложение было свёрнуто (`viewDidDisappear` в фоне приходит), и тогда открывать
-    /// беседу на возврате было бы не за чем — а закрыть её потом стало бы некому.
     func screenDisappeared() {
         suspended = false
         closeScreen()
     }
 
-    /// Гейта `isConfigured` здесь нет ПАРНО с `screenAppeared()`: экран, подписавшийся до
-    /// `configure`, обязан уметь отписаться — ядро держит делегата СИЛЬНО
-    /// (`RevbackChat.delegateRef`), и мёртвый экран жил бы у него до конца процесса.
+    /// §1.15, §1.17, §1.21, §1.24: немедленно записывает черновик, отменяет диктовку и сбрасывает троттл набора
+    /// `setTyping(nil)` ДО `backend.close()`, но НЕ снимает идущие загрузки файлов в пузырях (§1.21).
     private func closeScreen() {
         screenVisible = false
+        visitorPollTimer?.cancel()
+        visitorPollTimer = nil
+        flushDraft()
+        cancelVoice()
         cancelTimers()
+        backend.setTyping(nil)
         backend.close()
         rebuild()
     }
 
-    /// Гасятся ВСЕ отложенные работы: `markRead`, «Нет соединения», «Снова в сети» и полоса
-    /// отказа вложения. Иначе таймер сработал бы на закрытом экране, а `showBackOnline`/`transientError`
-    /// остались бы взведёнными и всплыли полосой при следующем показе.
     private func cancelTimers() {
         markReadTimer?.cancel(); markReadTimer = nil
         connectingTimer?.cancel(); connectingTimer = nil
-        backOnlineTimer?.cancel(); backOnlineTimer = nil
-        showBackOnline = false
+        toastTimer?.cancel(); toastTimer = nil
+        toast = nil
         clearTransient()
     }
 
@@ -221,32 +391,29 @@ final class ChatModel: ObservableObject, ChatBackendObserver {
     func backendDidUpdateMessages(_ rows: [MessageRow], hasMore: Bool) {
         messages = rows
         self.hasMore = hasMore
-        // §5 п. 4: прочтение отмечается по СОБЫТИЮ `Added` (`backendDidAddIncomingMessage`),
-        // а не по росту ленты: `loadMore` растит её так же, но прочтением не является.
+        syncDraftOwner()
+        onCoreMessagesUpdated(rows)
         rebuild()
     }
 
-    /// §5 п. 4: `ChatEvent.Added` с чужим сообщением — отметить прочтение с дебаунсом 500 мс.
-    /// На скрытом экране `markReadSoon()` сам ничего не делает (единое правило с Android).
     func backendDidAddIncomingMessage() {
         markReadSoon()
     }
 
-    /// §12 п. 24: отправку отменили — вложение потеряло соответствие в ядре. Показываем
-    /// ту же полосу, что и у сорвавшейся загрузки («Не удалось прикрепить файл», §6 строка 126):
-    /// причина для пользователя одна и та же — файл до сообщения не доехал.
-    /// Текст в поле НЕ восстанавливаем: §5 п. 5 чистит поле оптимистично, и возврат уже
-    /// стёртого черновика поверх того, что пользователь успел набрать заново, — хуже отказа.
     func backendDidDropSendWithoutAttachments() {
+        activePendingJobs.removeAll { $0.dispatchedToBackend && !$0.accepted }
+        syncPendingBubblesState()
         showTransient(.attachFailed)
     }
 
     func backendDidUpdateState(_ state: ConversationStateRow) {
         self.state = state
+        syncDraftOwner()
         rebuild()
     }
 
     func backendDidUpdateConnection(_ connection: ConnectionRow) {
+        syncDraftOwner()
         let before = self.connection
         self.connection = connection
         switch connection {
@@ -262,14 +429,6 @@ final class ChatModel: ObservableObject, ChatBackendObserver {
 
         switch connection {
         case .connecting:
-            // «Снова в сети» от прошлого возврата гасим: связь снова щупается
-            showBackOnline = false
-            backOnlineTimer?.cancel(); backOnlineTimer = nil
-            // §12 п. 78 (паритет Android): возврат сети — `Offline → Connecting → Connected`. После
-            // `Offline` «Нет соединения» уже на экране — держим её сразу, без выдержки, иначе на время переподключения
-            // полоса пропадала бы до «Снова в сети» (мигание, а при своём `failed` мелькала бы «Не доставлено»). Выдержка 3 с —
-            // только для обрыва, которого пользователь не видел (`Connected`/`Idle`/`Failed` → `Connecting`).
-            // `wasDisconnected` уже взвёл `Offline`.
             if before == .offline {
                 connectingOverdue = true
                 break
@@ -278,40 +437,12 @@ final class ChatModel: ObservableObject, ChatBackendObserver {
             let work = DispatchWorkItem { [weak self] in
                 guard let self, self.connection == .connecting else { return }
                 self.connectingOverdue = true
-                // Полоса «Нет соединения» реально показана — значит «Снова в сети» потом уместна
-                self.wasDisconnected = true
                 self.rebuild()
             }
             connectingTimer = work
             schedule(Self.connectingGrace, work)
 
-        case .offline, .failed:
-            connectingOverdue = false
-            wasDisconnected = true
-            showBackOnline = false
-            backOnlineTimer?.cancel(); backOnlineTimer = nil
-
-        case .connected:
-            connectingOverdue = false
-            // §6 строка 124: «Снова в сети» — ТОЛЬКО если полоса «Нет соединения»
-            // была реально показана, то есть после `.offline`/`.failed` или после сработавшего
-            // 3-секундного таймера `Connecting`. Штатный старт `Idle → Connecting → Connected`
-            // укладывается в 3 с, полосы не было — вспышки быть не должно.
-            // Единое правило с Android (`barWasShown`).
-            let hadProblem = wasDisconnected
-            if hadProblem {
-                wasDisconnected = false
-                showBackOnline = true
-                backOnlineTimer?.cancel()
-                let work = DispatchWorkItem { [weak self] in
-                    self?.showBackOnline = false
-                    self?.rebuild()
-                }
-                backOnlineTimer = work
-                schedule(Self.backOnlineDuration, work)
-            }
-
-        case .idle:
+        case .offline, .failed, .connected, .idle:
             connectingOverdue = false
         }
         rebuild()
@@ -319,85 +450,809 @@ final class ChatModel: ObservableObject, ChatBackendObserver {
 
     func backendDidUpdateBranding(_ branding: BrandingRow?) {
         self.branding = branding
+        syncDraftOwner()
         rebuild()
     }
 
-    /// §5 п. 2: `ChatEvent.Reset` — очистить локальное.
+    func didChangeOperatorTyping(_ typing: OperatorTypingRow?) {
+        self.operatorTyping = typing
+        rebuild()
+    }
+
+    /// §5 п. 2, §1.8, §1.15, §1.16, §1.17, §1.21: `ChatEvent.Reset` — очистить всё локальное.
     func backendDidReset() {
-        draft = ""
-        chips.forEach { backend.cancelUpload(uploadId: $0.id) }
+        cancelDraftTimer()
+        visitorPollTimer?.cancel()
+        visitorPollTimer = nil
+        hasPendingDraftSave = false
+        userTouchedDraft = false
+        syncedDraftOwner = nil
+        lastKnownVisitorId = nil
+        draftStore.clear(widgetKey: backend.widgetKey)
+        _draft = ""
+        draftCursorAtEndTick = 0
+
         chips = []
-        // Файлы, выбранные до сброса и ещё не готовые, плашками уже не станут.
+        chipFiles.removeAll()
         pickGeneration &+= 1
-        // §12 п. 75 (паритет Android п. 74): id отправленного с этого экрана относятся к прежней беседе.
-        sentHereIds = []
+        loadingMore = false
+
+        sentHereIds.removeAll()
+        retryingIds.removeAll()
+        sawSendingForRetry.removeAll()
+        quickReplyGuard.clear()
+        operatorTyping = nil
+        activeCopyMessageId = nil
+
+        toastTimer?.cancel(); toastTimer = nil
+        toast = nil
+
+        cancelVoice()
+        abortPendingJobs()
+        coreIdToLocalKey.removeAll()
+        localKeyToCoreId.removeAll()
         clearTransient()
+
+        syncDraftOwner()
+        if screenVisible { startVisitorPollIfNeeded() }
         rebuild()
     }
 
-    // MARK: действия
+    private func onCoreMessagesUpdated(_ rows: [MessageRow]) {
+        // 1. Очистка retryingIds (§1.8)
+        if retryingIds.isEmpty {
+            sawSendingForRetry.removeAll()
+        } else {
+            var kept: Set<String> = []
+            for id in retryingIds {
+                guard let msg = rows.first(where: { $0.id == id && $0.isMine }) else {
+                    sawSendingForRetry.remove(id)
+                    continue
+                }
+                switch msg.resolvedDeliveryStatus {
+                case .sending:
+                    sawSendingForRetry.insert(id)
+                    kept.insert(id)
+                case .failed:
+                    if sawSendingForRetry.contains(id) {
+                        // Переход Sending → Failed завершился новым отказом: снимаем, чтобы «Повторить» работал снова
+                        sawSendingForRetry.remove(id)
+                    } else {
+                        // `backend.retry(id)` только что вызван, снимок `Sending` ещё в пути
+                        kept.insert(id)
+                    }
+                case .sent, .readByOperator, .received:
+                    sawSendingForRetry.remove(id)
+                }
+            }
+            retryingIds = kept
+        }
 
-    /// §5 п. 5. Поле и чипы очищаются сразу (оптимистично, как на сайте).
+        // 2. Сброс кнопки «Копировать», если сообщение удалено или потеряло текст (§1.16)
+        if let copyId = activeCopyMessageId,
+           !rows.contains(where: { $0.id == copyId && $0.isCopyEligible }) {
+            activeCopyMessageId = nil
+        }
+
+        // 3. Снятие локальных пузырей, чьи сообщения уже вышли в снимок ядра (§1.21)
+        let coreIds = Set(rows.map(\.id))
+        let beforeCount = activePendingJobs.count
+        activePendingJobs.removeAll { job in
+            guard job.accepted, let coreId = job.acceptedCoreId else { return false }
+            return coreIds.contains(coreId)
+        }
+        if activePendingJobs.count != beforeCount {
+            rebuildPendingSnapshots()
+        }
+    }
+
+    // MARK: черновик (§1.15) и пользовательский ввод (§1.24)
+
+    func updateDraft(_ value: String) {
+        let capped = VoiceConfig.capDraft(value)
+        guard capped != _draft else { return }
+        _draft = capped
+        userTouchedDraft = true
+        clearTransient()
+        backend.setTyping(capped)
+        scheduleDraftSave()
+        rebuild()
+    }
+
+    private func scheduleDraftSave() {
+        cancelDraftTimer()
+        hasPendingDraftSave = true
+        let work = DispatchWorkItem { [weak self] in
+            self?.persistDraftNow()
+        }
+        draftSaveTimer = work
+        schedule(DraftStore.saveDelay, work)
+    }
+
+    func flushDraft() {
+        cancelDraftTimer()
+        if hasPendingDraftSave {
+            persistDraftNow()
+        }
+    }
+
+    private func persistDraftNow() {
+        cancelDraftTimer()
+        guard let wk = nonBlank(backend.widgetKey), let vid = backend.visitorId else { return }
+        draftStore.write(widgetKey: wk, visitorId: vid, text: _draft)
+        hasPendingDraftSave = false
+        syncedDraftOwner = DraftOwner(widgetKey: wk, visitorId: vid)
+        lastKnownVisitorId = vid
+    }
+
+    private func cancelDraftTimer() {
+        draftSaveTimer?.cancel()
+        draftSaveTimer = nil
+    }
+
+    private func syncDraftOwner() {
+        guard let wk = nonBlank(backend.widgetKey), let vid = backend.visitorId else { return }
+        var clearedStaleDraft = false
+        if let lastVid = lastKnownVisitorId, lastVid != vid {
+            cancelDraftTimer()
+            hasPendingDraftSave = false
+            userTouchedDraft = false
+            if !_draft.isEmpty {
+                _draft = ""
+                clearedStaleDraft = true
+            }
+            syncedDraftOwner = nil
+        }
+        let owner = DraftOwner(widgetKey: wk, visitorId: vid)
+        guard owner != syncedDraftOwner else {
+            if clearedStaleDraft { rebuild() }
+            return
+        }
+        syncedDraftOwner = owner
+        lastKnownVisitorId = vid
+
+        // `readFor` заодно стирает запись, если она принадлежала другому `visitorId`
+        let stored = draftStore.readFor(widgetKey: wk, visitorId: vid)
+        if !userTouchedDraft && _draft.isEmpty {
+            if let stored, !stored.isEmpty {
+                _draft = VoiceConfig.capDraft(stored)
+                rebuild()
+            } else if clearedStaleDraft {
+                rebuild()
+            }
+        } else if hasPendingDraftSave {
+            persistDraftNow()
+        }
+    }
+
+    private func startVisitorPollIfNeeded() {
+        if backend.visitorId != nil && nonBlank(backend.widgetKey) != nil { return }
+        guard visitorPollTimer == nil else { return }
+        scheduleNextVisitorPoll(remaining: Self.visitorPollAttempts)
+    }
+
+    private func scheduleNextVisitorPoll(remaining: Int) {
+        guard remaining > 0, screenVisible else {
+            visitorPollTimer = nil
+            return
+        }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.screenVisible else { return }
+            self.visitorPollTimer = nil
+            self.syncDraftOwner()
+            if self.backend.visitorId == nil || self.nonBlank(self.backend.widgetKey) == nil {
+                self.scheduleNextVisitorPoll(remaining: remaining - 1)
+            }
+        }
+        visitorPollTimer = work
+        schedule(Self.visitorPollInterval, work)
+    }
+
+    // MARK: быстрые кнопки приветствия (§1.6)
+
+    /// §1.6: отправляет текст кнопки обычным сообщением, НЕ трогая черновик, выбранные файлы и `setTyping`.
+    /// Повторное нажатие той же кнопки, пока её отправка в очереди, второго сообщения не создаёт.
+    func sendQuickReply(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        guard quickReplyGuard.tryAcquire(trimmed) else { return }
+
+        let genAtStart = resetGeneration
+        if ingestTurn.isCompleted {
+            backend.send(text: trimmed, attachments: []) { [weak self] id in
+                self?.quickReplyGuard.release(trimmed)
+                guard let self, genAtStart == self.resetGeneration else { return }
+                self.sentHereIds.insert(id)
+                self.rebuild()
+            }
+            return
+        }
+
+        let prev = ingestTurn
+        let next = TurnGate(isCompleted: false)
+        ingestTurn = next
+        Task { @MainActor [self] in
+            await prev.wait()
+            guard genAtStart == self.resetGeneration else {
+                next.complete()
+                self.quickReplyGuard.release(trimmed)
+                return
+            }
+            self.backend.send(text: trimmed, attachments: []) { [weak self] id in
+                self?.quickReplyGuard.release(trimmed)
+                guard let self, genAtStart == self.resetGeneration else { return }
+                self.sentHereIds.insert(id)
+                self.rebuild()
+            }
+            next.complete()
+        }
+    }
+
+    // MARK: отправка и очередь загрузок в пузыре (§1.21)
+
+    /// §1.15, §1.21, §1.24: поле и чипы сразу очищаются, черновик стирается, `setTyping(nil)`;
+    /// выбранные файлы грузятся в локальном пузыре в хвосте ленты, `backend.send` вызывается после загрузки всех
+    /// не снятых файлов с сохранением порядка отправок (`turn`).
     func send() {
         guard ui.sendEnabled else { return }
-        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let attachments = chips.compactMap(\.uploaded)
+        let text = _draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pickedItems: [(ChipRow, PickedFile)] = chips.compactMap { chip in
+            chipFiles.removeValue(forKey: chip.id).map { (chip, $0) }
+        }
+        chipFiles.removeAll()
+        guard !text.isEmpty || !pickedItems.isEmpty else { return }
+
+        cancelDraftTimer()
+        hasPendingDraftSave = false
+        userTouchedDraft = false
+        draftStore.clear(widgetKey: backend.widgetKey)
+        _draft = ""
         chips = []
-        draft = ""
         clearTransient()
-        backend.send(text: text, attachments: attachments, sent: { [weak self] id in
-            guard let self else { return }
-            self.sentHereIds.insert(id)
-            self.rebuild()
-        })
+        backend.setTyping(nil)
+
+        // Без файлов и при свободной очереди впереди — прямая синхронная отправка в ядро
+        if pickedItems.isEmpty && ingestTurn.isCompleted {
+            let genAtStart = resetGeneration
+            backend.send(text: text, attachments: []) { [weak self] id in
+                guard let self, genAtStart == self.resetGeneration else { return }
+                self.sentHereIds.insert(id)
+                self.rebuild()
+            }
+            rebuild()
+            return
+        }
+
+        pendingSeq += 1
+        let localId = "pending-\(pendingSeq)"
+        let prev = ingestTurn
+        let next = TurnGate(isCompleted: false)
+        ingestTurn = next
+        let items = pickedItems.enumerated().map { idx, pair in
+            PendingItem(itemId: "\(localId)-file-\(idx)-\(pair.0.id)", file: pair.1)
+        }
+        let job = PendingSendJob(
+            localId: localId,
+            text: text,
+            createdAt: now(),
+            items: items,
+            prevTurn: prev,
+            myTurn: next
+        )
+        activePendingJobs.append(job)
+        syncPendingBubblesState()
+        deliver(job)
+    }
+
+    private func nextUploadAttempt() -> Int {
+        uploadAttemptSeq += 1
+        return uploadAttemptSeq
+    }
+
+    private func deliver(_ job: PendingSendJob) {
+        guard !job.delivering, !job.accepted, !job.dispatchedToBackend else { return }
+        job.delivering = true
+        job.failed = false
+        for item in job.items where !item.cancelled && item.uploadedAttachment == nil {
+            item.failed = false
+        }
+        syncPendingBubblesState()
+
+        let genAtStart = resetGeneration
+        // §1.21: сильный захват `self` на время активной задачи доводит загрузку и `backend.send` до конца,
+        // даже если пользователь закрыл экран сразу после «Отправить».
+        job.deliveryTask = Task { @MainActor [self] in
+            defer {
+                job.delivering = false
+                job.deliveryTask = nil
+                if genAtStart == self.resetGeneration {
+                    self.syncPendingBubblesState()
+                }
+            }
+
+            for item in job.items {
+                if Task.isCancelled || genAtStart != self.resetGeneration || job.accepted || job.dispatchedToBackend {
+                    return
+                }
+                if item.cancelled || item.uploadedAttachment != nil { continue }
+
+                let uploadId = "\(item.itemId)-try-\(self.nextUploadAttempt())"
+                item.activeUploadId = uploadId
+                let waiter = UploadWaiter()
+                item.activeWaiter = waiter
+
+                let result: Result<UploadedAttachment, UploadFailure> = await withCheckedContinuation { cont in
+                    waiter.install(cont)
+                    self.backend.upload(
+                        uploadId: uploadId,
+                        fileName: item.file.name,
+                        mime: item.file.mime,
+                        data: item.file.data,
+                        localUri: item.file.localUri,
+                        preview: item.file.preview,
+                        onProgress: { [weak self] progress in
+                            guard let self,
+                                  genAtStart == self.resetGeneration,
+                                  !item.cancelled,
+                                  item.activeUploadId == uploadId else { return }
+                            let pct = uploadProgressPercent(progress)
+                            if pct != item.progressPercent {
+                                item.progressPercent = pct
+                                self.syncPendingBubblesState()
+                            }
+                        },
+                        completion: { outcome in
+                            waiter.resume(outcome)
+                        }
+                    )
+                }
+
+                if item.activeUploadId == uploadId { item.activeUploadId = nil }
+                if item.activeWaiter === waiter { item.activeWaiter = nil }
+
+                if Task.isCancelled || genAtStart != self.resetGeneration || job.accepted || job.dispatchedToBackend {
+                    return
+                }
+                if item.cancelled { continue }
+
+                switch result {
+                case .success(let uploaded):
+                    item.uploadedAttachment = uploaded
+                    item.progressPercent = 100
+                    item.failed = false
+                    self.syncPendingBubblesState()
+                case .failure(.cancelled):
+                    if !item.cancelled {
+                        self.failPendingJob(job, tooBig: false)
+                        return
+                    }
+                case .failure(.tooLarge):
+                    self.failPendingJob(job, tooBig: true)
+                    return
+                case .failure(.failed):
+                    self.failPendingJob(job, tooBig: false)
+                    return
+                }
+            }
+
+            if Task.isCancelled || genAtStart != self.resetGeneration || job.accepted || job.dispatchedToBackend {
+                return
+            }
+            let readyAttachments = job.items.filter { !$0.cancelled }.compactMap(\.uploadedAttachment)
+            if job.text.isEmpty && readyAttachments.isEmpty {
+                job.releaseTurn()
+                self.activePendingJobs.removeAll { $0 === job }
+                self.syncPendingBubblesState()
+                return
+            }
+
+            if let prev = job.prevTurn {
+                await prev.wait()
+            }
+            if Task.isCancelled || genAtStart != self.resetGeneration || job.accepted || job.dispatchedToBackend {
+                return
+            }
+
+            let finalAttachments = job.items.filter { !$0.cancelled }.compactMap(\.uploadedAttachment)
+            if job.text.isEmpty && finalAttachments.isEmpty {
+                job.releaseTurn()
+                self.activePendingJobs.removeAll { $0 === job }
+                self.syncPendingBubblesState()
+                return
+            }
+
+            job.dispatchedToBackend = true
+            self.backend.send(text: job.text, attachments: finalAttachments) { [weak self] coreId in
+                guard let self, genAtStart == self.resetGeneration else { return }
+                job.accepted = true
+                job.acceptedCoreId = coreId
+                self.sentHereIds.insert(coreId)
+                self.coreIdToLocalKey[coreId] = job.localId
+                self.localKeyToCoreId[job.localId] = coreId
+                self.syncPendingBubblesState()
+            }
+            job.releaseTurn()
+            self.syncPendingBubblesState()
+        }
+    }
+
+    private func failPendingJob(_ job: PendingSendJob, tooBig: Bool) {
+        job.releaseTurn()
+        job.failed = true
+        for item in job.items where !item.cancelled && item.uploadedAttachment == nil {
+            item.failed = true
+        }
+        if tooBig && screenVisible {
+            showTransient(.tooBig)
+        }
+        syncPendingBubblesState()
+    }
+
+    /// §1.21: «×» на плашке файла в локальном пузыре — отменяет загрузку файла и убирает его из пузыря;
+    /// если не осталось ни текста, ни файлов — снимает пузырь целиком без вызова `backend.send`.
+    func cancelPendingUpload(localMessageId: String, itemId: String) {
+        guard let job = activePendingJobs.first(where: { $0.localId == localMessageId }),
+              !job.accepted,
+              !job.dispatchedToBackend,
+              let item = job.items.first(where: { $0.itemId == itemId }),
+              !item.cancelled else { return }
+        item.cancelled = true
+        if let uploadId = item.activeUploadId {
+            item.activeUploadId = nil
+            backend.cancelUpload(uploadId: uploadId)
+        }
+        if let waiter = item.activeWaiter {
+            item.activeWaiter = nil
+            waiter.resume(.failure(.cancelled))
+        }
+
+        let hasRemainingItems = job.items.contains { !$0.cancelled }
+        if job.text.isEmpty && !hasRemainingItems {
+            job.deliveryTask?.cancel()
+            job.deliveryTask = nil
+            job.delivering = false
+            job.releaseTurn()
+            activePendingJobs.removeAll { $0 === job }
+        }
+        syncPendingBubblesState()
+    }
+
+    /// §1.21: «Повторить» на плашке файла или под локальным пузырём с упавшей загрузкой —
+    /// догружает ТОЛЬКО недогруженные файлы, защита от двойного тапа через `job.delivering`.
+    func retryPending(localMessageId: String) {
+        guard let job = activePendingJobs.first(where: { $0.localId == localMessageId }),
+              !job.delivering,
+              !job.accepted,
+              !job.dispatchedToBackend else { return }
+        clearTransient()
+        job.wasRetried = true
+        deliver(job)
+    }
+
+    private func abortPendingJobs() {
+        resetGeneration &+= 1
+        for job in activePendingJobs {
+            for item in job.items {
+                item.cancelled = true
+                if let uploadId = item.activeUploadId {
+                    item.activeUploadId = nil
+                    backend.cancelUpload(uploadId: uploadId)
+                }
+                if let waiter = item.activeWaiter {
+                    item.activeWaiter = nil
+                    waiter.resume(.failure(.cancelled))
+                }
+            }
+            job.deliveryTask?.cancel()
+            job.deliveryTask = nil
+            job.delivering = false
+            job.releaseTurn()
+        }
+        activePendingJobs.removeAll()
+        pendingBubbles.removeAll()
+        ingestTurn = TurnGate(isCompleted: true)
+    }
+
+    private func rebuildPendingSnapshots() {
+        let coreIds = Set(messages.map(\.id))
+        activePendingJobs.removeAll { job in
+            guard job.accepted, let coreId = job.acceptedCoreId else { return false }
+            return coreIds.contains(coreId)
+        }
+        pendingBubbles = activePendingJobs.map { job in
+            PendingBubbleState(
+                localId: job.localId,
+                text: job.text.isEmpty ? nil : job.text,
+                createdAt: job.createdAt,
+                items: job.items.filter { !$0.cancelled }.map { item in
+                    PendingUploadItemState(
+                        itemId: item.itemId,
+                        fileName: item.file.name,
+                        mime: item.file.mime,
+                        localUri: item.file.localUri,
+                        media: item.file.media,
+                        width: item.file.preview?.width,
+                        height: item.file.preview?.height,
+                        durationMs: item.file.preview?.durationMs ?? item.file.media.durationMs,
+                        hasThumbnail: item.file.preview?.thumbnail != nil,
+                        progressPercent: item.progressPercent,
+                        uploaded: item.uploadedAttachment != nil,
+                        failed: item.failed
+                    )
+                },
+                failed: job.failed,
+                retrying: job.wasRetried && job.delivering && !job.accepted && !job.dispatchedToBackend,
+                acceptedCoreId: job.acceptedCoreId
+            )
+        }
+    }
+
+    private func syncPendingBubblesState() {
+        rebuildPendingSnapshots()
         rebuild()
     }
 
+    // MARK: повтор и отмена сообщений ядра (§1.8)
+
+    private func resolveCoreId(_ id: String) -> String {
+        localKeyToCoreId[id] ?? id
+    }
+
+    /// §1.8: если `id` — локальный пузырь с упавшей загрузкой (§1.21), повторяет загрузку его файлов;
+    /// иначе заносит `coreId` в `retryingIds` (отдельно от `sentHereIds`) и один раз зовёт `backend.retry(messageId:)`.
     func retry(id: String) {
+        if activePendingJobs.contains(where: { $0.localId == id && !$0.accepted && !$0.dispatchedToBackend }) {
+            retryPending(localMessageId: id)
+            return
+        }
+        let coreId = resolveCoreId(id)
+        guard !retryingIds.contains(coreId) else { return }
         clearTransient()
-        sentHereIds.insert(id)
-        backend.retry(messageId: id)
-        rebuild()
-    }
-
-    /// §12 п. 78 (паритет Android `onRetryAll`): нажатие на полосу «Не доставлено — нажмите, чтобы повторить» —
-    /// повтор каждого СВОЕГО `failed` в порядке ленты. Чужое и своё в иных статусах не трогаем. id — в «отправлено
-    /// здесь» (§12 п. 73) ДО вызова, как у тапа по пузырю. §12 п. 79: одним вызовом `retryAll` — бэкенд
-    /// повторяет строки последовательно, и ядро ставит их в очередь в порядке ленты.
-    func retryAllFailed() {
-        let ids = messages.filter { $0.isMine && $0.failed }.map(\.id)
-        guard !ids.isEmpty else { return }
-        clearTransient()
-        sentHereIds.formUnion(ids)
-        backend.retryAll(messageIds: ids)
+        let currentlySending = messages.contains {
+            $0.id == coreId && $0.isMine && $0.resolvedDeliveryStatus == .sending
+        }
+        if currentlySending {
+            sawSendingForRetry.insert(coreId)
+        } else {
+            sawSendingForRetry.remove(coreId)
+        }
+        sentHereIds.insert(coreId)
+        retryingIds.insert(coreId)
+        backend.retry(messageId: coreId)
         rebuild()
     }
 
     func cancel(id: String) {
+        if let job = activePendingJobs.first(where: { $0.localId == id && !$0.accepted && !$0.dispatchedToBackend }) {
+            for item in job.items where !item.cancelled {
+                item.cancelled = true
+                if let uploadId = item.activeUploadId {
+                    item.activeUploadId = nil
+                    backend.cancelUpload(uploadId: uploadId)
+                }
+                if let waiter = item.activeWaiter {
+                    item.activeWaiter = nil
+                    waiter.resume(.failure(.cancelled))
+                }
+            }
+            job.deliveryTask?.cancel()
+            job.deliveryTask = nil
+            job.delivering = false
+            job.releaseTurn()
+            activePendingJobs.removeAll { $0 === job }
+            syncPendingBubblesState()
+            return
+        }
+        let coreId = resolveCoreId(id)
         clearTransient()
-        backend.cancel(messageId: id)
+        sawSendingForRetry.remove(coreId)
+        retryingIds.remove(coreId)
+        backend.cancel(messageId: coreId)
+        rebuild()
     }
 
-    /// §5 п. 3: один запрос за раз. Флаг снимает ЗАВЕРШЕНИЕ подгрузки, а не обновление ленты:
-    /// отказ (`loadMore` бросил или страница пустая) ленту не трогает вовсе, и при снятии по обновлению
-    /// экран залипал бы — история больше никогда не догружалась.
-    ///
-    /// §12 п. 56: `false` — запрос не ушёл (истории нет или прежний не завершён). Строки страницы
-    /// приходят коллектором ядра РАНЬШЕ, чем завершение снимет `loadingMore`, и лента успевает решить «пора» на
-    /// новой странице — такой отказ гейт ленты откатывает, а `loadMoreFinished` даёт ей новый повод проверки.
+    // MARK: копирование ответа и тосты (§1.16)
+
+    /// §1.16: тап по чужому неудалённому пузырю с непустым `text` переключает показ внешней кнопки «Копировать».
+    func toggleCopy(messageId: String) {
+        let coreId = resolveCoreId(messageId)
+        guard let msg = messages.first(where: { $0.id == coreId }), msg.isCopyEligible else { return }
+        activeCopyMessageId = (activeCopyMessageId == coreId) ? nil : coreId
+        rebuild()
+    }
+
+    /// §1.16: кладёт в буфер обмена именно `Message.text` (НЕ `formatted.text`), прячет кнопку «Копировать»
+    /// и показывает тост «Скопировано» на `1.0 с`.
+    func copyMessage(_ id: String) {
+        let coreId = resolveCoreId(id)
+        guard let msg = messages.first(where: { $0.id == coreId }),
+              msg.isCopyEligible,
+              let rawText = msg.text else { return }
+        activeCopyMessageId = nil
+        if copyToPasteboard(rawText) {
+            showToast(strings.copied, duration: ToastUiState.shortDuration)
+        } else {
+            rebuild()
+        }
+    }
+
+    private func showToast(_ message: String, duration: TimeInterval) {
+        toastSeq &+= 1
+        let id = toastSeq
+        toast = ToastUiState(id: id, message: message, duration: duration)
+        toastTimer?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.toast?.id == id else { return }
+            self.toast = nil
+            self.rebuild()
+        }
+        toastTimer = work
+        schedule(duration, work)
+        rebuild()
+    }
+
+    // MARK: микрофон — диктовка в поле (§1.17)
+
+    /// §1.17: нажатие кнопки микрофона в карточке композера.
+    func startVoice() {
+        guard ui.micVisible else { return }
+        guard voiceState == nil, activeVoiceSession == nil else { return }
+        if voicePermissions.permissionStatus() == .granted {
+            beginRecording()
+        } else {
+            voiceState = .awaitingPermission
+            rebuild()
+            voicePermissions.requestPermission { [weak self] granted in
+                self?.handleVoicePermissionResult(granted)
+            }
+        }
+    }
+
+    func handleVoicePermissionResult(_ granted: Bool) {
+        guard voiceState == .awaitingPermission else { return }
+        voiceState = nil
+        if !granted {
+            showToast(strings.micDenied, duration: ToastUiState.longDuration)
+            return
+        }
+        beginRecording()
+    }
+
+    private func beginRecording() {
+        guard activeVoiceSession == nil, voiceState == nil else { return }
+        let recorder = recorderFactory()
+        guard recorder.start() else {
+            recorder.cancel()
+            showToast(strings.micFailed, duration: ToastUiState.longDuration)
+            return
+        }
+        let session = VoiceSession(recorder: recorder)
+        activeVoiceSession = session
+        voiceState = .recording(elapsedSeconds: 0)
+        rebuild()
+        scheduleNextVoiceTick(session: session, nextSecond: 1)
+    }
+
+    private func scheduleNextVoiceTick(session: VoiceSession, nextSecond: Int) {
+        let work = DispatchWorkItem { [weak self] in
+            guard let self,
+                  self.activeVoiceSession === session,
+                  !session.stopping,
+                  !session.cancelled else { return }
+            self.voiceState = .recording(elapsedSeconds: nextSecond)
+            self.rebuild()
+            if nextSecond >= VoiceConfig.maxSeconds {
+                self.finishVoice()
+            } else {
+                self.scheduleNextVoiceTick(session: session, nextSecond: nextSecond + 1)
+            }
+        }
+        session.timerWork = work
+        schedule(1.0, work)
+    }
+
+    /// §1.17: кнопка «Готово» полосы записи голоса или авто-остановка на `2:00` (`120 с`).
+    func finishVoice() {
+        guard let session = activeVoiceSession, !session.stopping, !session.cancelled else { return }
+        guard case .recording(let frozenSeconds) = voiceState else { return }
+        session.stopping = true
+        session.timerWork?.cancel()
+        session.timerWork = nil
+        voiceState = .transcribing(elapsedSeconds: frozenSeconds)
+        rebuild()
+
+        let currentLang = language
+        session.transcribeTask = Task { @MainActor [weak self] in
+            let audioData = await session.recorder.stop()
+            if Task.isCancelled || session.cancelled {
+                session.recorder.cancel()
+                return
+            }
+            guard let self, self.activeVoiceSession === session, !session.cancelled else { return }
+            guard let audioData else {
+                self.endVoiceSession(session)
+                self.showToast(self.strings.micFailed, duration: ToastUiState.longDuration)
+                return
+            }
+            let result = await self.backend.transcribe(
+                audio: audioData,
+                mimeType: VoiceConfig.mimeType,
+                lang: currentLang
+            )
+            if Task.isCancelled || session.cancelled { return }
+            guard self.activeVoiceSession === session, !session.cancelled else { return }
+            self.endVoiceSession(session)
+            switch result {
+            case .text(let raw):
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty {
+                    self.showToast(self.strings.micUnheard, duration: ToastUiState.longDuration)
+                } else {
+                    self.insertDictation(trimmed)
+                }
+            case .tooLong:
+                self.showToast(self.strings.micTooLong, duration: ToastUiState.longDuration)
+            case .failed:
+                self.showToast(self.strings.micFailed, duration: ToastUiState.longDuration)
+            }
+        }
+    }
+
+    /// §1.17: кнопка «✕» во время записи или расшифровки, закрытие экрана или `Reset`.
+    func cancelVoice() {
+        let session = activeVoiceSession
+        activeVoiceSession = nil
+        if let session {
+            session.cancelled = true
+            session.timerWork?.cancel()
+            session.timerWork = nil
+            session.transcribeTask?.cancel()
+            session.transcribeTask = nil
+            session.recorder.cancel()
+        }
+        if voiceState != nil {
+            voiceState = nil
+            rebuild()
+        }
+    }
+
+    private func endVoiceSession(_ session: VoiceSession) {
+        session.timerWork?.cancel()
+        session.timerWork = nil
+        if activeVoiceSession === session {
+            activeVoiceSession = nil
+            voiceState = nil
+            rebuild()
+        }
+    }
+
+    private func insertDictation(_ transcribed: String) {
+        let kept = VoiceConfig.trimTrailingWhitespace(_draft)
+        let joined = kept.isEmpty ? transcribed : "\(kept) \(transcribed)"
+        _draft = VoiceConfig.capDraft(joined)
+        draftCursorAtEndTick &+= 1
+        userTouchedDraft = true
+        clearTransient()
+        scheduleDraftSave()
+        rebuild()
+    }
+
+    // MARK: подгрузка истории, прочтение и обновление (§5 пп. 3, 4, §6 строка 123, §1.20)
+
     @discardableResult
     func loadMore() -> Bool {
         guard hasMore, !loadingMore else { return false }
         loadingMore = true
+        rebuild()
         backend.loadMore { [weak self] in
             guard let self else { return }
             self.loadingMore = false
             self.loadMoreFinished &+= 1
+            self.rebuild()
         }
         return true
     }
 
-    /// §5 п. 4: дебаунс 500 мс, в фоне не зовём.
     func markReadSoon() {
         guard screenVisible else { return }
         markReadTimer?.cancel()
@@ -409,23 +1264,6 @@ final class ChatModel: ObservableObject, ChatBackendObserver {
         schedule(Self.markReadDebounce, work)
     }
 
-    /// §6 строка 123: «Обновить» → `conversation.close(); open()` и свежий снимок.
-    /// Делегата ядра при этом не трогаем: экран с себя подписку не снимает (иначе между
-    /// `close()` и `open()` колбэки ушли бы в никуда), её снимает только уход с экрана.
-    ///
-    /// Гейта `isConfigured` здесь нет: показ до `configure` тоже подписывает экран и
-    /// взводит `screenVisible` (§12 п. 47), поэтому «первым показом» «Обновить» оборачивается
-    /// только для экрана, который `screenAppeared()` ещё не звал вовсе (или у которого его
-    /// отменил уход в фон). Ветка оставлена страховкой: без неё такой тап не дал бы ни ленты,
-    /// ни отметки прочтения, ни `screenVisible` — а значит, и уход с экрана не закрыл бы
-    /// беседу, и ядро молча погасило бы баннеры пушей (§12 п. 46).
-    ///
-    /// `markReadSoon()` — на ОБЕИХ ветках: «Обновить» у видимого экрана
-    /// тоже может обернуться полноценным открытием подписки (её мог забрать второй экран),
-    /// и без отметки счётчик непрочитанного у ядра стоял бы до следующего чужого сообщения
-    /// или до следующего показа экрана — человек в это время читает ленту. Лишней отметки
-    /// нет: `markReadSoon()` дебаунсится 500 мс и молчит на скрытом экране (§5 п. 4),
-    /// а у ядра `markRead` троттлится 2 с.
     func refresh() {
         guard screenVisible else {
             screenAppeared()
@@ -435,19 +1273,12 @@ final class ChatModel: ObservableObject, ChatBackendObserver {
         markReadSoon()
     }
 
-    // MARK: вложения (§5 п. 6)
+    // MARK: выбор файлов над полем (§1.12, §1.21)
 
-    /// §5 п. 6: лимит размера из брендинга; без брендинга — жёсткий потолок ядра (10 МБ), а не «сколько угодно».
-    /// Публичный, потому что `PhotoPicker` отбрасывает слишком большое видео ДО чтения байтов в память: без потолка
-    /// видео на сотни мегабайт поднималось бы в память приложения-хоста.
     var maxFileSize: Int64 { branding?.maxFileSize ?? CoreConvert.defaultMaxFileSize }
 
-    /// §5 п. 6. Порядок проверок — СНАЧАЛА лимит 10 чипов, ПОТОМ размер файла
-    /// (единое правило с Android).
-    /// `localUri` — копия выбранного файла в кэше (§5 п. 7): свой пузырь рисует картинку
-    /// из неё, не дожидаясь ни загрузки, ни обратного скачивания.
-    /// `media` — плашка (вид, миниатюра, размер, длительность), `preview` — превью для ядра; оба снимает
-    /// пикер вне главного потока. Без `media` — плашка по MIME без миниатюры (плитка-заглушка или карточка).
+    /// §1.12, §1.21: проверяет лимит 10 файлов и `maxFileSize`; выбранный файл встаёт чипом над полем с локальным
+    /// превью и НЕ начинает грузиться до нажатия «Отправить».
     func attach(fileName: String, mime: String, data: Data, localUri: String? = nil,
                 media: ChipMedia? = nil, preview: UploadPreview? = nil) {
         guard chips.count < ChatUiState.maxAttachmentsPerMessage else {
@@ -459,44 +1290,22 @@ final class ChatModel: ObservableObject, ChatBackendObserver {
             return
         }
         clearTransient()
-        // id загрузки задаёт экран: чип и его загрузка связываются по нему, а не по имени файла —
-        // два «IMG_0001.HEIC» из пикера соответствие по имени ломают напрочь.
-        let uploadId = UUID().uuidString
+        chipSeq += 1
+        let chipId = "chip-\(chipSeq)"
         let chipMedia = media ?? ChipMedia(kind: ChipKind.of(mime: mime), tile: nil,
                                            byteCount: Int64(data.count), durationMs: nil)
-        chips.append(ChipRow(id: uploadId, fileName: fileName, uploading: true, uploaded: nil, media: chipMedia))
-        backend.upload(uploadId: uploadId, fileName: fileName, mime: mime,
-                       data: data, localUri: localUri, preview: preview) { [weak self] result in
-            guard let self, let idx = self.chips.firstIndex(where: { $0.id == uploadId }) else { return }
-            switch result {
-            case .success(let attachment):
-                self.chips[idx].uploading = false
-                self.chips[idx].uploaded = attachment
-            case .failure(.failed):
-                self.chips.remove(at: idx)
-                self.showTransient(.attachFailed)
-            case .failure(.cancelled):
-                // Отмену сделал сам пользователь — полосы отказа быть не должно (§6 строка 126)
-                self.chips.remove(at: idx)
-            }
-            self.rebuild()
-        }
+        let picked = PickedFile(name: fileName, mime: mime, data: data, localUri: localUri,
+                                media: chipMedia, preview: preview)
+        chipFiles[chipId] = picked
+        chips.append(ChipRow(id: chipId, fileName: fileName, uploading: false, uploaded: nil, media: chipMedia))
         rebuild()
     }
 
-    /// Выбранный файл из пикера целиком.
     func attach(_ file: PickedFile) {
         attach(fileName: file.name, mime: file.mime, data: file.data, localUri: file.localUri,
                media: file.media, preview: file.preview)
     }
 
-    /// Начало выбора файлов — пикер зовёт в момент, когда файлы выбраны. Настройка хранения читается здесь, на каждом
-    /// выборе, а не при создании экрана: модуль мог быть настроен позже или заново. Без хранения истории на диске
-    /// своей копии нет; модуль ещё не настроен — тоже нет: настройка неизвестна, а копия, записанная вопреки ей,
-    /// осталась бы на диске.
-    ///
-    /// Плашки и отказ сверяются с поколением экрана на момент выбора: пришедшее после `Reset` плашкой не становится,
-    /// полосы не поднимает, а его копия с обложкой удаляется. Модель держится слабо: экрана нет — копия тоже не нужна.
     func beginPick() -> PickSink {
         let generation = pickGeneration
         return PickSink(
@@ -516,41 +1325,34 @@ final class ChatModel: ObservableObject, ChatBackendObserver {
     }
 
     func removeChip(id: String) {
-        backend.cancelUpload(uploadId: id)
+        chipFiles.removeValue(forKey: id)
         chips.removeAll { $0.id == id }
         clearTransient()
         rebuild()
     }
 
-    // MARK: картинки (§5 п. 7)
+    // MARK: картинки и обложки видео (§5 пп. 7, 8)
 
-    /// Метод изолирован главным потоком НАМЕРЕННО: словарь `inflightImages` — обычный
-    /// `Dictionary`, а зовут метод из `.task` каждого пузыря, то есть с пула потоков.
-    /// Два фото в одном сообщении появляются одновременно, и две записи в словарь
-    /// сошлись бы на его переаллокации — и гонка, и лишний запрос к ядру.
-    /// Поэтому бухгалтерия словаря идёт на main, а дорогое (перевод `KotlinByteArray → Data`
-    /// и декодирование `UIImage`) — в `Task.detached`.
     @MainActor
     func image(messageId: String, index: Int32) async -> UIImage? {
-        if let cached = images.image(messageId: messageId, index: index) { return cached }
-        let key = "\(messageId)#\(index)"
+        let coreId = resolveCoreId(messageId)
+        if let cached = images.image(messageId: coreId, index: index) { return cached }
+        let key = "\(coreId)#\(index)"
         if let running = inflightImages[key] { return await running.value }
 
-        // `Task` заводится в изоляции main и её наследует, поэтому запись в кэш — тоже на main.
         let task = Task<UIImage?, Never> { [weak self] in
             guard let self else { return nil }
             let backend = self.backend
             let loaded: (image: UIImage, cost: Int)? = await Task.detached(priority: .userInitiated) {
                 let data: Data? = await withCheckedContinuation { cont in
-                    backend.attachmentBytes(messageId: messageId, index: index) { cont.resume(returning: $0) }
+                    backend.attachmentBytes(messageId: coreId, index: index) { cont.resume(returning: $0) }
                 }
-                // Подвыборка + стоимость по распакованным байтам (§12 п. 45, паритет с decodeSampled на Android)
                 guard let data else { return nil }
                 return ImageCache.decodeSampled(data)
             }.value
             guard let loaded else { return nil }
-            self.images.store(loaded.image, messageId: messageId, index: index, cost: loaded.cost)
-            self.failedImages.remove(key)   // доехала позже — прежний отказ больше не действует
+            self.images.store(loaded.image, messageId: coreId, index: index, cost: loaded.cost)
+            self.failedImages.remove(key)
             return loaded.image
         }
         inflightImages[key] = task
@@ -559,31 +1361,21 @@ final class ChatModel: ObservableObject, ChatBackendObserver {
         return result
     }
 
-    /// Синхронное чтение уже декодированной картинки: ячейка UIKit-ленты при `configure`
-    /// ставит её сразу — переиспользование, повторный показ и `reconfigureItems` идут без плашки и без смены
-    /// высоты. Нет в кэше — `nil`, дальше асинхронный `image(messageId:index:)`. Ядро не дёргает.
     @MainActor
     func cachedImage(messageId: String, index: Int32) -> UIImage? {
-        images.image(messageId: messageId, index: index)
+        images.image(messageId: resolveCoreId(messageId), index: index)
     }
 
-    /// Память отказов: картинку, которую не удалось загрузить, ячейка UIKit-ленты при повторном
-    /// показе строки рисует ссылкой СРАЗУ — без плашки 150 и новой загрузки (иначе высота прыгает 150 ↔ строка
-    /// ссылки). Пишет ячейка по исходу загрузки (и своё фото из `localUri`, и чужое у ядра) — ключ `id#index`
-    /// строки. Живёт, пока жив экран (модель); удачная загрузка той же картинки отказ снимает.
     @MainActor
     func rememberImageFailure(messageId: String, index: Int32) {
-        failedImages.insert(ImageCache.key(messageId: messageId, index: index) as String)
+        failedImages.insert(ImageCache.key(messageId: resolveCoreId(messageId), index: index) as String)
     }
 
     @MainActor
     func imageFailed(messageId: String, index: Int32) -> Bool {
-        failedImages.contains(ImageCache.key(messageId: messageId, index: index) as String)
+        failedImages.contains(ImageCache.key(messageId: resolveCoreId(messageId), index: index) as String)
     }
 
-    /// Связь вернулась (`reconnects`) — память отказов сбрасывается, лента перезагружает видимые строки с отказом.
-    /// Иначе после разового сбоя сети картинка не грузилась бы до закрытия экрана. Память отказов обложек видео —
-    /// тоже (отказ мог быть сбоем сети при открытии чата без связи; паритет Android `missingCovers`).
     @MainActor
     func forgetImageFailures() {
         failedImages.removeAll()
@@ -591,27 +1383,20 @@ final class ChatModel: ObservableObject, ChatBackendObserver {
         failureGeneration += 1
     }
 
-    /// То же для своих из `localUri`: `localImage(uri:)` кладёт декодированную картинку в общий кэш (`local#uri`).
     func cachedLocalImage(uri: String) -> UIImage? {
         images.localImage(uri: uri)
     }
 
-    // MARK: обложки видео
-
-    /// Синхронное чтение уже декодированной обложки с сервера (ключ `thumb#id#index`) — как `cachedImage`.
     @MainActor
     func cachedThumbnail(messageId: String, index: Int32) -> UIImage? {
-        images.thumbnail(messageId: messageId, index: index)
+        images.thumbnail(messageId: resolveCoreId(messageId), index: index)
     }
 
-    /// Обложка видео с сервера (`attachmentThumbnail`). Один запрос на пару (`id`, `index`) за раз, как у `image`.
-    /// Отказ (404 — обложки нет, или сеть) запоминается: строка в новой ячейке сразу рисует ссылку и ядро больше
-    /// не спрашивает. Ключ отдельный от отказов картинок; сбрасывает память возврат связи (`forgetImageFailures`)
-    /// — 404 от сбоя сети не отличить, а повтор раз на возврат связи дёшев.
     @MainActor
     func thumbnail(messageId: String, index: Int32) async -> UIImage? {
-        if let cached = images.thumbnail(messageId: messageId, index: index) { return cached }
-        let key = ImageCache.thumbnailKey(messageId: messageId, index: index) as String
+        let coreId = resolveCoreId(messageId)
+        if let cached = images.thumbnail(messageId: coreId, index: index) { return cached }
+        let key = ImageCache.thumbnailKey(messageId: coreId, index: index) as String
         if failedThumbnails.contains(key) { return nil }
         if let running = inflightThumbnails[key] { return await running.value }
 
@@ -621,15 +1406,12 @@ final class ChatModel: ObservableObject, ChatBackendObserver {
             let fetch = { () async -> (image: UIImage, cost: Int)? in
                 await Task.detached(priority: .userInitiated) {
                     let data: Data? = await withCheckedContinuation { cont in
-                        backend.attachmentThumbnail(messageId: messageId, index: index) { cont.resume(returning: $0) }
+                        backend.attachmentThumbnail(messageId: coreId, index: index) { cont.resume(returning: $0) }
                     }
                     guard let data else { return nil }
                     return ImageCache.decodeSampled(data)
                 }.value
             }
-            // Отказ запроса, начатого ДО возврата связи, но пришедший ПОСЛЕ сброса памяти отказов,
-            // не запоминаем (строка осталась бы ссылкой до следующего реконнекта) — один повтор; отказ повтора без
-            // новой смены поколения запоминается как обычно.
             var generation = self.failureGeneration
             var loaded = await fetch()
             if loaded == nil, generation != self.failureGeneration {
@@ -640,7 +1422,7 @@ final class ChatModel: ObservableObject, ChatBackendObserver {
                 if generation == self.failureGeneration { self.failedThumbnails.insert(key) }
                 return nil
             }
-            self.images.storeThumbnail(loaded.image, messageId: messageId, index: index, cost: loaded.cost)
+            self.images.storeThumbnail(loaded.image, messageId: coreId, index: index, cost: loaded.cost)
             return loaded.image
         }
         inflightThumbnails[key] = task
@@ -649,53 +1431,40 @@ final class ChatModel: ObservableObject, ChatBackendObserver {
         return result
     }
 
-    /// Известный отказ обложки с сервера.
     @MainActor
     func thumbnailFailed(messageId: String, index: Int32) -> Bool {
-        failedThumbnails.contains(ImageCache.thumbnailKey(messageId: messageId, index: index) as String)
+        failedThumbnails.contains(ImageCache.thumbnailKey(messageId: resolveCoreId(messageId), index: index) as String)
     }
 
-    /// Свои вложения — из `localUri` (§5 п. 7). Адрес относительный (`revback-cache://…`,
-    /// §12 п. 27), в файл его разворачивает `CacheUri`: он же поднимает старые записи с
-    /// абсолютным `file://`, переехавшие вместе с контейнером данных приложения.
-    /// Чтение файла и декодирование — ВНЕ главного потока: `Data(contentsOf:)` на main
-    /// подвешивает прокрутку ленты.
-    /// Декодированное своё фото ложится в общий кэш картинок (ключ `local#uri`, тот же бюджет
-    /// §12 п. 43) — повторный показ строки берёт его синхронно (`cachedLocalImage`) и файл не перечитывает.
     func localImage(uri: String) async -> UIImage? {
         if let cached = images.localImage(uri: uri) { return cached }
         guard let url = CacheUri.resolve(uri) else { return nil }
         let images = self.images
         return await Task.detached(priority: .userInitiated) { () -> UIImage? in
             guard let data = try? Data(contentsOf: url),
-                  let decoded = ImageCache.decodeSampled(data)   // своё фото — тоже с подвыборкой (§12 п. 45)
+                  let decoded = ImageCache.decodeSampled(data)
             else { return nil }
-            images.storeLocal(decoded.image, uri: uri, cost: decoded.cost)   // `NSCache` потокобезопасен
+            images.storeLocal(decoded.image, uri: uri, cost: decoded.cost)
             return decoded.image
         }.value
     }
 
-    /// §5 п. 8: байты вложения как есть (для системного просмотрщика).
-    /// Перевод `KotlinByteArray → Data` побайтовый и дорогой (§12 спеки),
-    /// поэтому результат кэшируется по (`messageId`, `index`) на время жизни экрана:
-    /// повторный тап по той же ссылке ядро уже не дёргает.
-    /// Изоляция main — та же причина, что у `image(messageId:index:)`: метод зовут тапы по
-    /// вложениям, то есть с пула потоков, а сам запрос уходит в `Task.detached`.
     @MainActor
     func bytes(messageId: String, index: Int32) async -> Data? {
-        let key = ImageCache.key(messageId: messageId, index: index)
+        let coreId = resolveCoreId(messageId)
+        let key = ImageCache.key(messageId: coreId, index: index)
         if let cached = bytesCache.object(forKey: key) { return cached as Data }
         let backend = self.backend
         let data: Data? = await Task.detached(priority: .userInitiated) {
             await withCheckedContinuation { cont in
-                backend.attachmentBytes(messageId: messageId, index: index) { cont.resume(returning: $0) }
+                backend.attachmentBytes(messageId: coreId, index: index) { cont.resume(returning: $0) }
             }
         }.value
         if let data { bytesCache.setObject(data as NSData, forKey: key, cost: data.count) }
         return data
     }
 
-    // MARK: транзиентные полосы (§6 строка 126)
+    // MARK: транзиентные полосы (§1.3 / §6 строка 126)
 
     private func showTransient(_ error: TransientError) {
         transientError = error
@@ -714,6 +1483,12 @@ final class ChatModel: ObservableObject, ChatBackendObserver {
         transientError = nil
     }
 
+    private func nonBlank(_ value: String?) -> String? {
+        guard let value else { return nil }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
     // MARK: пересборка
 
     private func rebuild() {
@@ -723,14 +1498,24 @@ final class ChatModel: ObservableObject, ChatBackendObserver {
             connection: connection,
             branding: branding,
             hasMore: hasMore,
-            draft: draft,
+            draft: _draft,
             chips: chips,
             transientError: transientError,
             connectingOverdue: connectingOverdue,
-            showBackOnline: showBackOnline,
             timeZone: timeZone,
             strings: strings,
-            sentHereIds: sentHereIds
+            language: language,
+            sentHereIds: sentHereIds,
+            retryingIds: retryingIds,
+            operatorTyping: operatorTyping,
+            activeCopyMessageId: activeCopyMessageId,
+            toast: toast,
+            hostHasMicUsageDescription: cachedHostHasMic,
+            voiceState: voiceState,
+            draftCursorAtEndTick: draftCursorAtEndTick,
+            loadingMore: loadingMore,
+            pendingBubbles: pendingBubbles,
+            coreIdToLocalKey: coreIdToLocalKey
         ))
     }
 }

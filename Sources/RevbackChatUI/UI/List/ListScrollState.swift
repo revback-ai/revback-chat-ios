@@ -153,7 +153,7 @@ struct ListScrollState {
     mutating func scrollAnimationEnded(geometry: ListGeometry) -> ScrollKind? {
         if statusBarScrolling {
             statusBarScrolling = false
-            followsEnd = geometry.atEnd
+            followsEnd = geometry.nearBottom
             return .withoutGesture
         }
         if animatingToEnd {
@@ -163,15 +163,29 @@ struct ListScrollState {
         return nil
     }
 
+    /// §1.19: нажатие плашки «↓ Новое сообщение» — переводит автомат в `followsEnd = true` и запускает прокрутку к концу.
+    @discardableResult
+    mutating func requestUserScrollToEnd(geometry: ListGeometry, animated: Bool) -> Bool {
+        interacting = false
+        fingerDown = false
+        awaitingDeceleration = false
+        pendingEnd = false
+        flingStopped = false
+        cancelScrollAnimations()
+        followsEnd = true
+        guard animated else { return false }
+        return beginAnimatedScrollToEnd(geometry: geometry)
+    }
+
     // MARK: - Доступность
 
     /// Свой `accessibilityScroll` ставит смещение под этим флагом.
     mutating func beginAccessibilityScroll() { accessibilityScrolling = true }
 
-    /// Завершение `accessibilityScroll` — «прокрутка без жеста»: `followsEnd` по геометрии.
+    /// Завершение `accessibilityScroll` — «прокрутка без жеста»: `followsEnd` по геометрии (`nearBottom`).
     mutating func accessibilityScrolled(geometry: ListGeometry) {
         accessibilityScrolling = false
-        followsEnd = geometry.atEnd
+        followsEnd = geometry.nearBottom
     }
 
     /// Прокрутка к строке по фокусу элемента VoiceOver.
@@ -179,7 +193,7 @@ struct ListScrollState {
 
     mutating func focusScrolled(geometry: ListGeometry) {
         focusScrolling = false
-        followsEnd = geometry.atEnd
+        followsEnd = geometry.nearBottom
     }
 
     // MARK: - Жест
@@ -242,7 +256,7 @@ struct ListScrollState {
         fingerDown = false
         awaitingDeceleration = false
         flingStopped = false
-        followsEnd = geometry.atEnd
+        followsEnd = geometry.nearBottom
         return [.gestureEnded, .checkLoadMore]
     }
 
@@ -277,12 +291,12 @@ struct ListScrollState {
     mutating func scrolled(geometry: ListGeometry) -> ScrollKind {
         if programmaticDepth > 0 { return .programmatic }
         if accessibilityScrolling || focusScrolling {
-            followsEnd = geometry.atEnd
+            followsEnd = geometry.nearBottom
             return .withoutGesture
         }
         if animatingToEnd { return .programmatic }
         if interacting { return .gesture }
-        followsEnd = geometry.atEnd
+        followsEnd = geometry.nearBottom
         if !statusBarScrolling { unownedOffsetCount += 1 }
         return .withoutGesture
     }
@@ -306,7 +320,7 @@ struct ListScrollState {
     /// После `.anchor`/`.keep` вне жеста и анимаций лента оказалась у конца (строки ниже читающего
     /// удалены, перемер укоротил строку) — «у конца» снова состояние, следующее входящее докручивается.
     mutating func contentSettled(geometry: ListGeometry) {
-        guard !interacting, !animatingToEnd, !statusBarScrolling, geometry.atEnd else { return }
+        guard !interacting, !animatingToEnd, !statusBarScrolling, geometry.nearBottom else { return }
         followsEnd = true
     }
 

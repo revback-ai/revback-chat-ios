@@ -38,9 +38,11 @@ extension InvertedTableHost {
 final class InvertedTableView: UITableView {
 
     static let mirrorY = CGAffineTransform(scaleX: 1, y: -1)
-    /// §4 строка 68: ячейка несёт по 4 pt вокруг пузыря (`MessageCell.verticalInset`), таблица — 8 с каждой стороны:
-    /// 8 + 4 = 12 (паддинг ленты) у краёв, 4 + 4 = 8 (зазор) между пузырями.
-    static let contentInsetEdge: CGFloat = Theme.listPadding - MessageCell.verticalInset
+    /// §1.4: ячейка несёт по `5 pt` вокруг содержимого (`MessageCell.verticalInset`, зазор `5 + 5 = 10 pt`);
+    /// у визуального низа (`insetEndEdge`) таблица добавляет `14 - 5 = 9 pt`, у визуального верха (`insetStartEdge`) — `8 - 5 = 3 pt`.
+    static let insetEndEdge: CGFloat = Theme.listBottomPadding - MessageCell.verticalInset
+    static let insetStartEdge: CGFloat = Theme.listTopPadding - MessageCell.verticalInset
+    static let contentInsetEdge: CGFloat = insetEndEdge
 
     let orientation: ListOrientation
     weak var host: InvertedTableHost?
@@ -107,11 +109,17 @@ final class InvertedTableView: UITableView {
         // Жест по короткой ленте — касание (§12 пп. 56, 58).
         alwaysBounceVertical = true
         keyboardDismissMode = .none
-        contentInset = UIEdgeInsets(top: Self.contentInsetEdge, left: 0, bottom: Self.contentInsetEdge, right: 0)
+        contentInset = orientation == .inverted
+            ? UIEdgeInsets(top: Self.insetEndEdge, left: 0, bottom: Self.insetStartEdge, right: 0)
+            : UIEdgeInsets(top: Self.insetStartEdge, left: 0, bottom: Self.insetEndEdge, right: 0)
         // «Top» перевёрнутой таблицы — визуальный низ, а у конца UIKit делегата не зовёт вовсе. Тап по
         // статус-бару принимает прокси контейнера — единственный вид со `scrollsToTop` в окне.
         scrollsToTop = false
         register(MessageCell.self, forCellReuseIdentifier: MessageCell.reuseIdentifier)
+        register(DaySeparatorCell.self, forCellReuseIdentifier: DaySeparatorCell.reuseIdentifier)
+        register(OlderHistoryCell.self, forCellReuseIdentifier: OlderHistoryCell.reuseIdentifier)
+        register(OperatorTypingCell.self, forCellReuseIdentifier: OperatorTypingCell.reuseIdentifier)
+        register(WelcomeIntroCell.self, forCellReuseIdentifier: WelcomeIntroCell.reuseIdentifier)
     }
 
     @available(*, unavailable)
@@ -178,7 +186,9 @@ final class InvertedTableView: UITableView {
     override var accessibilityElements: [Any]? {
         get {
             guard orientation == .inverted else { return super.accessibilityElements }
-            return visibleCells.sorted { Self.screenMinY($0) < Self.screenMinY($1) }
+            return visibleCells
+                .filter { !$0.accessibilityElementsHidden }
+                .sorted { Self.screenMinY($0) < Self.screenMinY($1) }
         }
         set { super.accessibilityElements = newValue }
     }
@@ -247,7 +257,7 @@ final class MessageListContainerView: UIView {
         table = InvertedTableView(orientation: orientation)
         scrollToTopProxy = ScrollToTopProxyView()
         super.init(frame: .zero)
-        backgroundColor = UIColor(Theme.listBackground)
+        backgroundColor = Theme.panelBgUIColor
         // Прокси — под таблицей: тапов он не перехватывает, а `scrollsToTop` перекрытие не мешает.
         addSubview(scrollToTopProxy)
         addSubview(table)

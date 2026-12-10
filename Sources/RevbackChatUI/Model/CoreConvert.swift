@@ -47,7 +47,6 @@ enum CoreConvert {
                 )
             },
             sentAt: date(m.sentAt),
-            ticks: ticks(m),
             // Единое правило с Android (`failedOwn = isMine && status is Failed`):
             // «не доставлено» — свойство СВОЕГО сообщения; чужой `Failed` пузырь не метит.
             failed: m.isMine && m.status is MessageStatus.Failed,
@@ -61,30 +60,46 @@ enum CoreConvert {
             // §12 п. 71: «отправлено с этого устройства» — своё из очереди этого устройства: `Sending` (оптимистичная
             // строка `Outbox.send`) или `Failed` (локальный отказ/сбой). Своё с сервера (эхо отправленного с другого
             // устройства) ядро маппит в `Sent`/`ReadByOperator` (`MessageDto.toMessage`). Единое правило с Android.
-            sentHere: m.isMine && (m.status is MessageStatus.Sending || m.status is MessageStatus.Failed)
+            sentHere: m.isMine && (m.status is MessageStatus.Sending || m.status is MessageStatus.Failed),
+            formatted: row(m.formatted),
+            deliveryStatus: deliveryStatus(m)
         )
     }
 
-    /// §4 строка 73: галочки только у своих. `Sending`/`Sent` → «✓», `ReadByOperator` → «✓✓»,
-    /// `Failed` → нет.
-    private static func ticks(_ m: Message) -> Ticks {
-        guard m.isMine else { return .none }
-        if m.status is MessageStatus.ReadByOperator { return .double }
-        if m.status is MessageStatus.Sending || m.status is MessageStatus.Sent { return .one }
-        return .none
+    static func row(_ f: Formatted?) -> FormattedRow? {
+        guard let f else { return nil }
+        return FormattedRow(
+            text: f.text,
+            marks: f.marks.map { m in
+                MarkRow(kind: m.kind, start: Int(m.start), end: Int(m.end), url: m.url)
+            }
+        )
+    }
+
+    private static func deliveryStatus(_ m: Message) -> DeliveryStatusRow {
+        guard m.isMine else { return .received }
+        if m.status is MessageStatus.Failed { return .failed }
+        if m.status is MessageStatus.Sending { return .sending }
+        if m.status is MessageStatus.ReadByOperator { return .readByOperator }
+        if m.status is MessageStatus.Sent { return .sent }
+        return .sending
     }
 
     private static func senderRow(_ m: Message) -> SenderRow {
         if m.isMine { return .mine }
-        if let a = m.sender as? Sender.Agent { return .agent(name: a.name) }
-        if let a = m.sender as? Sender.Assistant { return .assistant(name: a.name) }
+        return senderRow(m.sender)
+    }
+
+    static func senderRow(_ sender: Sender?) -> SenderRow {
+        if let a = sender as? Sender.Agent { return .agent(name: a.name) }
+        if let a = sender as? Sender.Assistant { return .assistant(name: a.name) }
         // Отправитель вида, которого SDK не знает, рисуется как оператор: имя из него, отдельного ярлыка нет.
-        if let a = m.sender as? Sender.Other { return .agent(name: a.name) }
-        if m.sender is Sender.System { return .system }
+        if let a = sender as? Sender.Other { return .agent(name: a.name) }
+        if sender is Sender.System { return .system }
         return .unknown
     }
 
-    // MARK: брендинг и состояния
+    // MARK: брендинг, печатает, диктовка и состояния
 
     static func row(_ b: Branding?) -> BrandingRow? {
         guard let b else { return nil }
@@ -96,8 +111,25 @@ enum CoreConvert {
             logoUrl: notBlank(b.logoUrl),
             welcomeText: b.welcomeText,
             attachmentsEnabled: b.features.attachments,
-            maxFileSize: b.maxFileSize
+            maxFileSize: b.maxFileSize,
+            quickReplies: b.quickReplies,
+            voiceInput: b.features.voiceInput
         )
+    }
+
+    static func row(_ t: TypingState?) -> OperatorTypingRow? {
+        guard let t else { return nil }
+        return OperatorTypingRow(
+            sender: t.sender.map(senderRow(_:)),
+            until: date(t.until)
+        )
+    }
+
+    static func row(_ r: TranscriptionResult) -> TranscriptionResultRow {
+        if let text = r as? TranscriptionResult.Text { return .text(text.text) }
+        if r is TranscriptionResult.TooLong { return .tooLong }
+        if let failed = r as? TranscriptionResult.Failed { return .failed(failed.reason) }
+        return .failed("unknown")
     }
 
     /// Потолок размера вложения, когда брендинга ещё нет (первый запуск без сети, ключ неизвестен).

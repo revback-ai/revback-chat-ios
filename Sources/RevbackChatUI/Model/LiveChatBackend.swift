@@ -12,6 +12,8 @@ protocol CoreSubscription: AnyObject {
     var isConfigured: Bool { get }
     /// `nil` — снять делегата.
     func setDelegate(_ delegate: RevbackChatDelegate?)
+    /// Подписка на поток `conversation.operatorTyping` (в `RevbackChatDelegate` колбэка для него нет).
+    func observeOperatorTyping(_ onChange: @escaping (TypingState?) -> Void) -> () -> Void
     func openConversation()
     func closeConversation()
 }
@@ -23,6 +25,16 @@ protocol CoreSubscription: AnyObject {
 final class LiveCoreSubscription: CoreSubscription {
     var isConfigured: Bool { RevbackChat.shared.isConfigured }
     func setDelegate(_ delegate: RevbackChatDelegate?) { RevbackChat.shared.setDelegate(delegate: delegate) }
+    func observeOperatorTyping(_ onChange: @escaping (TypingState?) -> Void) -> () -> Void {
+        let flow = SkieSwiftOptionalStateFlow(RevbackChat.shared.conversation.operatorTyping)
+        let task = Task {
+            for await state in flow {
+                if Task.isCancelled { break }
+                onChange(state)
+            }
+        }
+        return { task.cancel() }
+    }
     func openConversation() { RevbackChat.shared.conversation.open() }
     func closeConversation() { RevbackChat.shared.conversation.close() }
 }
@@ -67,14 +79,12 @@ final class LiveChatBackend: NSObject, ChatBackend, RevbackChatDelegate {
     /// Экран-НЕвладелец уничтожиться может, но ему и закрывать нечего: беседа либо чужая живая
     /// (её гасить нельзя), либо уже закрыта. Плюс `deinit` приходит на произвольном потоке.
     private var didOpen = false
+    private var cancelTypingSubscription: (() -> Void)?
 
     private let core: CoreSubscription
-    /// Повтор одной строки у ядра. Подменяет только тест порядка `retryAll` (§12 п. 79): ядро из тестов не поднять.
-    private let retryOne: (String) async -> Void
 
-    init(core: CoreSubscription = LiveCoreSubscription(), retryOne: ((String) async -> Void)? = nil) {
+    init(core: CoreSubscription = LiveCoreSubscription()) {
         self.core = core
-        self.retryOne = retryOne ?? { id in _ = try? await RevbackChat.shared.conversation.retry(messageId: id) }
         super.init()
     }
 
@@ -84,13 +94,26 @@ final class LiveChatBackend: NSObject, ChatBackend, RevbackChatDelegate {
     private var uploaded: [String: Attachment] = [:]
     private var uploads: [String: any Upload] = [:]
     /// Отмена, пришедшая раньше ручки загрузки: `upload(file:)` зовётся вне главного потока
-    /// после побайтового перевода `Data → KotlinByteArray`, и тап по крестику чипа
+    /// после побайтового перевода `Data → KotlinByteArray`, и тап по крестику плашки
     /// вполне успевает случиться до того, как ручка доедет в `uploads`.
     private var cancelledUploads: Set<String> = []
+    /// Фоновое наблюдение за `ChatEvent.Reset`, пока идут загрузки файлов в пузырях после закрытия экрана (§1.21).
+    private var uploadResetWatchTask: Task<Void, Never>?
+    /// Хвост последовательной очереди `send`: сохраняет порядок сообщений ядра при пачке отправок подряд (§1.21).
+    private var lastSendTask: Task<Void, Never>?
 
     var isConfigured: Bool { core.isConfigured }
 
     var persistHistory: Bool? { RevbackChat.shared.config?.persistHistory }
+
+    var widgetKey: String? { RevbackChat.shared.config?.widgetKey }
+
+    var visitorId: String? { RevbackChat.shared.visitorId }
+
+    private func stopTypingSubscription() {
+        cancelTypingSubscription?()
+        cancelTypingSubscription = nil
+    }
 
     // MARK: подписка
 
@@ -104,8 +127,19 @@ final class LiveChatBackend: NSObject, ChatBackend, RevbackChatDelegate {
         NSLog("[RevbackChatUI] готовый экран занимает RevbackChat.setDelegate на время показа; "
             + "хосту свой RevbackChatDelegate не ставить — для бейджа setUnreadListener, "
             + "для токена setTokenSyncListener (README «Известные ограничения»)")
+        if let prev = Self.delegateOwner, prev !== self {
+            prev.stopTypingSubscription()
+        }
+        stopTypingSubscription()
         core.setDelegate(self)
         Self.delegateOwner = self
+        cancelTypingSubscription = core.observeOperatorTyping { [weak self] state in
+            let row = CoreConvert.row(state)
+            self?.onMain { [weak self] in
+                guard let self, Self.delegateOwner === self else { return }
+                self.observer?.didChangeOperatorTyping(row)
+            }
+        }
         core.openConversation()
         didOpen = true
         pushSnapshots()
@@ -136,6 +170,7 @@ final class LiveChatBackend: NSObject, ChatBackend, RevbackChatDelegate {
             core.closeConversation()
         }
         didOpen = false
+        stopTypingSubscription()
         // Делегата снимает только ВЛАДЕЛЕЦ подписки — по той же причине: чужого снимать нельзя.
         guard owner === self else { return }
         Self.delegateOwner = nil
@@ -188,6 +223,9 @@ final class LiveChatBackend: NSObject, ChatBackend, RevbackChatDelegate {
 
         let branding = CoreConvert.row(RevbackChat.shared.branding.value)
         onMain { [weak self] in self?.observer?.backendDidUpdateBranding(branding) }
+
+        let typing = CoreConvert.row(conversation.operatorTyping.value)
+        onMain { [weak self] in self?.observer?.didChangeOperatorTyping(typing) }
     }
 
     // MARK: RevbackChatDelegate (колбэки НЕ с главного потока)
@@ -247,10 +285,11 @@ final class LiveChatBackend: NSObject, ChatBackend, RevbackChatDelegate {
             return
         }
         let ids = attachments.map(\.id)
-        // §12 п. 73: `Outbox.send` возвращает строку сразу после записи оптимистичной строки (до сети) — id тот же, что
-        // в ленте и у подтверждения (`confirmOwn` по id). Возврат доезжает до главной очереди раньше снимка со `Sent`:
-        // тот ставится в неё только после ответа сервера (одно RTT), а очередь идёт по порядку.
-        Task { [self] in
+        let previous = lastSendTask
+        // §12 п. 73, §1.21: `Outbox.send` возвращает строку сразу после записи оптимистичной строки (до сети) — id тот же,
+        // что в ленте и у подтверждения. Цепочка `previous` гарантирует строгий FIFO-порядок в `conversation.send`.
+        lastSendTask = Task { [self] in
+            _ = await previous?.value
             let message = try? await conversation.send(text: text, attachments: core)
             await MainActor.run {
                 ids.forEach { uploaded.removeValue(forKey: $0) }
@@ -260,17 +299,7 @@ final class LiveChatBackend: NSObject, ChatBackend, RevbackChatDelegate {
     }
 
     func retry(messageId: String) {
-        Task { [self] in await retryOne(messageId) }
-    }
-
-    /// §12 п. 79: ОДНА задача, id обходятся последовательно через `await` — следующий повтор
-    /// ставится в очередь ядра только после того, как предыдущий туда встал. Задача на каждый id (как у `retry`) порядок
-    /// в очереди не гарантирует, и оператор получил бы сообщения не в порядке ленты.
-    func retryAll(messageIds: [String]) {
-        guard !messageIds.isEmpty else { return }
-        Task { [self] in
-            for id in messageIds { await retryOne(id) }
-        }
+        Task { [self] in _ = try? await conversation.retry(messageId: messageId) }
     }
 
     func cancel(messageId: String) {
@@ -289,35 +318,87 @@ final class LiveChatBackend: NSObject, ChatBackend, RevbackChatDelegate {
         Task { [self] in try? await conversation.markRead(upTo: nil) }
     }
 
+    func setTyping(_ draft: String?) {
+        conversation.setTyping(draft: draft)
+    }
+
+    func transcribe(audio: Data, mimeType: String, lang: String) async -> TranscriptionResultRow {
+        let bytes = CoreConvert.byteArray(audio)
+        do {
+            let result = try await conversation.transcribe(audio: bytes, mimeType: mimeType, lang: lang)
+            return CoreConvert.row(result)
+        } catch {
+            return .failed("cancelled")
+        }
+    }
+
+    private func ensureUploadResetWatcher() {
+        guard uploadResetWatchTask == nil else { return }
+        let flow = SkieSwiftSharedFlow(conversation.events)
+        uploadResetWatchTask = Task { [weak self] in
+            for await event in flow {
+                if Task.isCancelled { break }
+                if event is ChatEvent.Reset {
+                    await MainActor.run { [weak self] in
+                        guard let self else { return }
+                        for (_, handle) in self.uploads { handle.cancel() }
+                        self.uploads.removeAll()
+                        self.uploaded.removeAll()
+                        self.observer?.backendDidReset()
+                        self.stopUploadResetWatcherIfIdle()
+                    }
+                }
+            }
+        }
+    }
+
+    private func stopUploadResetWatcherIfIdle() {
+        guard uploads.isEmpty else { return }
+        uploadResetWatchTask?.cancel()
+        uploadResetWatchTask = nil
+    }
+
     func upload(uploadId: String, fileName: String, mime: String, data: Data, localUri: String?,
                 preview: UploadPreview?,
+                onProgress: @escaping (Float) -> Void,
                 completion: @escaping (Result<UploadedAttachment, UploadFailure>) -> Void) {
-        Task.detached { [weak self] in
-            guard let self else { return }
-            // §5 п. 7: `localUri` доезжает до `Attachment.localUri` своего сообщения
-            // (`Uploader.kt:47`) — свой пузырь рисует картинку из файла, не качая её обратно.
-            // Превью — кадр второй загрузкой, длительность и размеры в `send` (ядро проверяет границы само).
+        ensureUploadResetWatcher()
+        // §1.21: `self` захватывается сильно, как в `send`, — закрытие экрана НЕ снимает начатые после «Отправить»
+        // загрузки файлов; по завершении `handle.await()` задача заканчивается и отпускает `self`.
+        Task.detached { [self] in
             let source = FileSource(fileName: fileName, mime: mime, bytes: CoreConvert.byteArray(data))
                 .withLocalUri(localUri: localUri)
                 .withPreview(preview: preview.map(CoreConvert.mediaPreview(_:)))
             let handle = self.conversation.upload(file: source)
+            let initialProgress = handle.progress.value.floatValue
             let cancelledEarly = await MainActor.run { () -> Bool in
                 if self.cancelledUploads.remove(uploadId) != nil { return true }
                 self.uploads[uploadId] = handle
+                onProgress(initialProgress)
                 return false
             }
             if cancelledEarly { handle.cancel() }
+            let progressFlow = SkieSwiftStateFlow(handle.progress)
+            let progressTask = Task {
+                for await value in progressFlow {
+                    if Task.isCancelled { break }
+                    let p = value.floatValue
+                    await MainActor.run { onProgress(p) }
+                }
+            }
             let result = try? await handle.await()
+            progressTask.cancel()
             await MainActor.run {
                 self.uploads.removeValue(forKey: uploadId)
                 self.cancelledUploads.remove(uploadId)
+                self.stopUploadResetWatcherIfIdle()
                 if let done = result as? UploadResult.Done, !cancelledEarly {
                     self.uploaded[uploadId] = done.attachment
                     completion(.success(UploadedAttachment(id: uploadId)))
                 } else if cancelledEarly || result is UploadResult.Cancelled {
-                    // Отмену сделал пользователь — чип снимается молча, без полосы отказа
-                    // (§6 строка 126, единое правило с Android)
                     completion(.failure(.cancelled))
+                } else if let failed = result as? UploadResult.Failed, failed.reason == "too_large" {
+                    completion(.failure(.tooLarge))
                 } else {
                     completion(.failure(.failed))
                 }
@@ -333,6 +414,7 @@ final class LiveChatBackend: NSObject, ChatBackend, RevbackChatDelegate {
             cancelledUploads.insert(uploadId)
         }
         uploaded.removeValue(forKey: uploadId)
+        stopUploadResetWatcherIfIdle()
     }
 
     func attachmentBytes(messageId: String, index: Int32, completion: @escaping (Data?) -> Void) {

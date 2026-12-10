@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 
 /// Плоские снимки данных ядра. Маппер `ChatUiState.make(_:)` работает только с ними —
 /// поэтому правила §4/§6 тестируются без xcframework.
@@ -10,6 +11,34 @@ enum AttachmentDisplayKind: Equatable {
     /// Правило веб-виджета: вид `video` ИЛИ MIME `video/*` (`MediaRules.isVideo`).
     case video
     case file
+}
+
+/// Плашка загрузки на конкретном файле в локальном пузыре после «Отправить» (§1.21, `.up-plate`):
+/// - `.uploading` — «Загружается {n} %» + кнопка «×»;
+/// - `.failed` — «Не отправлено» + кнопка «Повторить» + кнопка «×».
+enum UploadPlateUiState: Equatable {
+    case uploading(localMessageId: String, itemId: String, progressPercent: Int)
+    case failed(localMessageId: String, itemId: String)
+
+    var localMessageId: String {
+        switch self {
+        case .uploading(let id, _, _), .failed(let id, _): return id
+        }
+    }
+
+    var itemId: String {
+        switch self {
+        case .uploading(_, let itemId, _), .failed(_, let itemId): return itemId
+        }
+    }
+}
+
+/// Процент загрузки файла для плашки `.up-plate` (§1.21, `widget.js` `Math.min(100, Math.floor(...))`):
+/// целое число `0..100` округлением вниз (`floor`).
+func uploadProgressPercent(_ progress: Float) -> Int {
+    if progress.isNaN || progress <= 0 { return 0 }
+    if progress >= 1 { return 100 }
+    return min(100, max(0, Int(floor(progress * 100))))
 }
 
 struct AttachmentRow: Equatable {
@@ -37,15 +66,10 @@ struct AttachmentRow: Equatable {
     /// не скачать — только из копии. Входит в равенство: подтверждение своего меняет строку, и ячейка перезапускает
     /// загрузку картинки и обложки (паритет Android `AttachmentUi.onServer`).
     var onServer: Bool = true
-}
-
-enum Ticks: Equatable {
-    /// §4 строка 73: `Failed` и все чужие — галочек нет.
-    case none
-    /// §4 строка 73: `Sending` / `Sent` → «✓».
-    case one
-    /// §4 строка 73: `ReadByOperator` → «✓✓» цветом #bfe3ff, opacity 1.
-    case double
+    /// Плашка хода/ошибки загрузки файла в локальном пузыре (§1.21); `nil` — уже загружено или сообщение ядра.
+    var uploadPlate: UploadPlateUiState? = nil
+    /// Миниатюра из памяти для локального пузыря до отправки, когда локальная копия на диск не писалась (§1.21).
+    var previewTile: UIImage? = nil
 }
 
 /// Подпись отправителя нужна только для `Agent` / `Assistant` (§4 строка 71).
@@ -58,13 +82,43 @@ enum SenderRow: Equatable {
     case unknown
 }
 
+enum DeliveryStatusRow: Equatable {
+    case received
+    case sending
+    case sent
+    case readByOperator
+    case failed
+}
+
+struct MarkRow: Equatable {
+    var kind: String
+    var start: Int
+    var end: Int
+    var url: String? = nil
+}
+
+struct FormattedRow: Equatable {
+    var text: String
+    var marks: [MarkRow]
+}
+
+struct OperatorTypingRow: Equatable {
+    var sender: SenderRow?
+    var until: Date
+}
+
+enum TranscriptionResultRow: Equatable {
+    case text(String)
+    case tooLong
+    case failed(String)
+}
+
 struct MessageRow: Equatable {
     var id: String
     var isMine: Bool
     var text: String?
     var attachments: [AttachmentRow]
     var sentAt: Date
-    var ticks: Ticks
     var failed: Bool
     var deleted: Bool
     var sender: SenderRow
@@ -74,6 +128,24 @@ struct MessageRow: Equatable {
     /// `Failed` (локальный отказ/сбой отправки). Своё с сервера — эхо отправленного с другого устройства (веб) — ядро
     /// отдаёт `Sent`/`ReadByOperator`: не «здесь». По признаку лента докручивает своё всегда, а эхо — как входящее.
     var sentHere: Bool = false
+    /// Оформление ответа оператора, AI или системы (§1.10, `Message.formatted`).
+    var formatted: FormattedRow? = nil
+    /// Точный статус доставки сообщения ядра (§1.8); при `nil` (тестовые фикстуры) выводится из `isMine`/`failed`/`sentHere`.
+    var deliveryStatus: DeliveryStatusRow? = nil
+
+    var resolvedDeliveryStatus: DeliveryStatusRow {
+        if let deliveryStatus { return deliveryStatus }
+        if !isMine { return .received }
+        if failed { return .failed }
+        if sentHere { return .sending }
+        return .sent
+    }
+
+    /// Доступна ли у сообщения кнопка «Копировать» (§1.16: только чужие неудалённые с непустым `text`).
+    var isCopyEligible: Bool {
+        guard !isMine, !deleted, !unreadable, let text else { return false }
+        return !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 }
 
 struct BrandingRow: Equatable {
@@ -83,6 +155,8 @@ struct BrandingRow: Equatable {
     var welcomeText: String?
     var attachmentsEnabled: Bool
     var maxFileSize: Int64
+    var quickReplies: [String] = []
+    var voiceInput: Bool = false
 }
 
 enum ConversationStateRow: Equatable {
@@ -108,14 +182,14 @@ enum TransientError: Equatable {
     case limit
 }
 
-/// Чип выбранного файла над композером (§4 строка 80).
+/// Чип выбранного файла над композером (§1.12, §1.21).
+/// При выборе файл НЕ грузится — загрузка начинается в пузыре после нажатия «Отправить».
 struct ChipRow: Equatable, Identifiable {
     var id: String
     var fileName: String
-    /// Загрузка ещё идёт — кнопка отправки неактивна (§5 п. 6).
-    var uploading: Bool
-    /// Готовое вложение ядра; nil, пока грузится.
-    var uploaded: UploadedAttachment?
+    /// Устаревший флаг загрузки до «Отправить» (всегда `false` по §1.21, оставлен с дефолтом до перевёрстки `AttachChips` в 4C).
+    var uploading: Bool = false
+    var uploaded: UploadedAttachment? = nil
     /// Плашка вложения: вид, миниатюра, размер файла, длительность. По умолчанию — карточка документа.
     var media: ChipMedia = .file(byteCount: 0)
 }
